@@ -41,6 +41,7 @@ type
     fdonthideedge: boolean;
     FGroupIndex: Integer;
     FGlyph: Pointer;
+    FDarkGlyph: Pointer;
     FDown: Boolean;
     FDragging: Boolean;
     FAllowAllUp: Boolean;
@@ -54,6 +55,8 @@ type
     procedure UpdateExclusive;
     function GetGlyph: TBitmap;
     procedure SetGlyph(Value: TBitmap);
+    function GetDarkGlyph: TBitmap;
+    procedure SetDarkGlyph(Value: TBitmap);
     function GetNumGlyphs: TNumGlyphs;
     procedure SetNumGlyphs(Value: TNumGlyphs);
     procedure SetDown(Value: Boolean);
@@ -91,6 +94,8 @@ type
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
     procedure Click; override;
+    { Optional runtime artwork; Glyph is retained for every non-dark mode. }
+    property DarkGlyph: TBitmap read GetDarkGlyph write SetDarkGlyph;
   published
     property Action;
     property donthideedge: boolean read fdonthideedge write fdonthideedge;
@@ -203,7 +208,7 @@ function DrawButtonFace(Canvas: TCanvas; const Client: TRect;
 
 implementation
 
-uses Consts, SysUtils, ActnList, ImgList, Themes;
+uses Consts, SysUtils, ActnList, ImgList, Themes, FSMPDarkMode;
 
 {$R Buttons.res}
 
@@ -365,7 +370,7 @@ type
     procedure Invalidate;
     function CreateButtonGlyph(State: TButtonState): Integer;
     procedure DrawButtonGlyph(Canvas: TCanvas; const GlyphPos: TPoint;
-      State: TButtonState; Transparent: Boolean);
+      State: TButtonState; Transparent, ForceGDI: Boolean);
     procedure DrawButtonText(Canvas: TCanvas; const Caption: string;
       TextBounds: TRect; State: TButtonState; BiDiFlags: Longint);
     procedure CalcButtonLayout(Canvas: TCanvas; const Client: TRect;
@@ -378,7 +383,8 @@ type
     { return the text rectangle }
     function Draw(Canvas: TCanvas; const Client: TRect; const Offset: TPoint;
       const Caption: string; Layout: TButtonLayout; Margin, Spacing: Integer;
-      State: TButtonState; Transparent: Boolean; BiDiFlags: Longint): TRect;
+      State: TButtonState; Transparent: Boolean; BiDiFlags: Longint;
+      ForceGDI: Boolean = False): TRect;
     property Glyph: TBitmap read FOriginal write SetGlyph;
     property NumGlyphs: TNumGlyphs read FNumGlyphs write SetNumGlyphs;
     property OnChange: TNotifyEvent read FOnChange write FOnChange;
@@ -698,7 +704,7 @@ begin
 end;
 
 procedure TButtonGlyph.DrawButtonGlyph(Canvas: TCanvas; const GlyphPos: TPoint;
-  State: TButtonState; Transparent: Boolean);
+  State: TButtonState; Transparent, ForceGDI: Boolean);
 var
   Index: Integer;
   Details: TThemedElementDetails;
@@ -712,7 +718,12 @@ begin
   Index := CreateButtonGlyph(State);
   with GlyphPos do
   begin
-    if ThemeServices.ThemesEnabled then
+    { Theme drawing may tint even the transparent glyph rectangle in the
+      native pressed state. Keep the shared GDI surface visible. }
+    if ForceGDI then
+      ImageList_DrawEx(FGlyphList.Handle, Index, Canvas.Handle, X, Y, 0, 0,
+        clNone, clNone, ILD_TRANSPARENT)
+    else if ThemeServices.ThemesEnabled then
     begin
       R.TopLeft := GlyphPos;
       R.Right := R.Left + FOriginal.Width div FNumGlyphs;
@@ -895,13 +906,13 @@ end;
 function TButtonGlyph.Draw(Canvas: TCanvas; const Client: TRect;
   const Offset: TPoint; const Caption: string; Layout: TButtonLayout;
   Margin, Spacing: Integer; State: TButtonState; Transparent: Boolean;
-  BiDiFlags: LongInt): TRect;
+  BiDiFlags: LongInt; ForceGDI: Boolean): TRect;
 var
   GlyphPos: TPoint;
 begin
   CalcButtonLayout(Canvas, Client, Offset, Caption, Layout, Margin, Spacing,
     GlyphPos, Result, BiDiFlags);
-  DrawButtonGlyph(Canvas, GlyphPos, State, Transparent);
+  DrawButtonGlyph(Canvas, GlyphPos, State, Transparent, ForceGDI);
   DrawButtonText(Canvas, Caption, Result, State, BiDiFlags);
 end;
 
@@ -952,13 +963,14 @@ begin
   FLayout := blGlyphLeft;
   FTransparent := True;
   Inc(ButtonCount);
-  fwin8plus := ((Win32MajorVersion = 6) and (Win32MinorVersion >= 2)) or (Win32MajorVersion = 10);
+  fwin8plus := ((Win32MajorVersion = 6) and (Win32MinorVersion >= 2)) or ((Win32MajorVersion = 10) and (Win32BuildNumber < 21996));
 end;
 
 destructor TSpeedButton.Destroy;
 begin
   Dec(ButtonCount);
   inherited Destroy;
+  TButtonGlyph(FDarkGlyph).Free;
   TButtonGlyph(FGlyph).Free;
 end;
 
@@ -973,6 +985,7 @@ var
   Button: TThemedButton;
   ToolButton: TThemedToolBar;
   Details: TThemedElementDetails;
+  ButtonGlyph: TButtonGlyph;
 begin
   if not Enabled then
   begin
@@ -985,6 +998,37 @@ begin
     else
       FState := bsUp;
   Canvas.Font := Self.Font;
+  ButtonGlyph := TButtonGlyph(FGlyph);
+  if DarkModeActive and (FDarkGlyph <> nil) then
+    if not TButtonGlyph(FDarkGlyph).Glyph.Empty then
+      ButtonGlyph := TButtonGlyph(FDarkGlyph);
+
+  { The unified GDI surface is used on every OS, including pressed states. }
+  if DarkModeActive then
+  begin
+    PaintRect := ClientRect;
+    Canvas.Brush.Color := clBtnFace;
+    Offset := Point(0, 0);
+    if FState in [bsDown, bsExclusive] then
+    begin
+      Canvas.Brush.Color := DarkModeSysColor(COLOR_BTNSHADOW);
+      Offset := Point(1, 1);
+    end
+    else if Enabled and MouseInControl then Canvas.Brush.Color := $00383838;
+    if FState in [bsDown, bsExclusive] then
+      PaintDarkPressedButton(Canvas.Handle, PaintRect)
+    else
+      Canvas.FillRect(PaintRect);
+    if not (FState in [bsDown, bsExclusive]) and
+      (not FFlat or MouseInControl or fdonthideedge) then
+    begin
+      Canvas.Brush.Color := clBtnShadow;
+      Canvas.FrameRect(PaintRect);
+    end;
+    ButtonGlyph.Draw(Canvas, PaintRect, Offset, Caption, FLayout,
+      FMargin, FSpacing, FState, Transparent, DrawTextBiDiModeFlags(0), True);
+    Exit;
+  end;
 
   if ThemeServices.ThemesEnabled then
   begin
@@ -1046,7 +1090,7 @@ begin
     end
     else
       Offset := Point(0, 0);
-    TButtonGlyph(FGlyph).Draw(Canvas, PaintRect, Offset, Caption, FLayout, FMargin, FSpacing, FState, Transparent,
+    ButtonGlyph.Draw(Canvas, PaintRect, Offset, Caption, FLayout, FMargin, FSpacing, FState, Transparent,
       DrawTextBiDiModeFlags(0));
   end
   else
@@ -1088,7 +1132,7 @@ begin
       Offset.X := 0;
       Offset.Y := 0;
     end;
-    TButtonGlyph(FGlyph).Draw(Canvas, PaintRect, Offset, Caption, FLayout, FMargin,
+    ButtonGlyph.Draw(Canvas, PaintRect, Offset, Caption, FLayout, FMargin,
       FSpacing, FState, Transparent, DrawTextBiDiModeFlags(0));
   end;
 end;
@@ -1218,6 +1262,35 @@ end;
 function TSpeedButton.GetGlyph: TBitmap;
 begin
   Result := TButtonGlyph(FGlyph).Glyph;
+end;
+
+function TSpeedButton.GetDarkGlyph: TBitmap;
+begin
+  if FDarkGlyph = nil then
+  begin
+    FDarkGlyph := TButtonGlyph.Create;
+    TButtonGlyph(FDarkGlyph).OnChange := GlyphChanged;
+  end;
+  Result := TButtonGlyph(FDarkGlyph).Glyph;
+end;
+
+procedure TSpeedButton.SetDarkGlyph(Value: TBitmap);
+begin
+  if Value = nil then
+  begin
+    TButtonGlyph(FDarkGlyph).Free;
+    FDarkGlyph := nil;
+  end
+  else
+  begin
+    if FDarkGlyph = nil then
+    begin
+      FDarkGlyph := TButtonGlyph.Create;
+      TButtonGlyph(FDarkGlyph).OnChange := GlyphChanged;
+    end;
+    TButtonGlyph(FDarkGlyph).Glyph := Value;
+  end;
+  Invalidate;
 end;
 
 procedure TSpeedButton.SetGlyph(Value: TBitmap);
@@ -1423,6 +1496,8 @@ begin
     Invalidate;
     CreateButtonGlyph(FState);
   end;
+  if FDarkGlyph <> nil then
+    TButtonGlyph(FDarkGlyph).Invalidate;
 end;
 
 procedure TSpeedButton.CMMouseEnter(var Message: TMessage);
@@ -1616,7 +1691,7 @@ begin
       State := bsUp;
   end;
 
-  if ThemeServices.ThemesEnabled then
+  if ThemeServices.ThemesEnabled or LegacyPushButtonAvailable then
   begin
     if not Enabled then
       Button := tbPushButtonDisabled
@@ -1630,11 +1705,26 @@ begin
       Button := tbPushButtonNormal;
 
     Details := ThemeServices.GetElementDetails(Button);
-    // Parent background.
-    ThemeServices.DrawParentBackground(Handle, DrawItemStruct.hDC, @Details, True);
-    // Button shape.
-    ThemeServices.DrawElement(DrawItemStruct.hDC, Details, DrawItemStruct.rcItem);
-    R := ThemeServices.ContentRect(FCanvas.Handle, Details, DrawItemStruct.rcItem);
+    if ThemeServices.ThemesEnabled then
+    begin
+      ThemeServices.DrawParentBackground(Handle, DrawItemStruct.hDC, @Details, True);
+      ThemeServices.DrawElement(DrawItemStruct.hDC, Details, DrawItemStruct.rcItem);
+      R := ThemeServices.ContentRect(FCanvas.Handle, Details, DrawItemStruct.rcItem);
+    end
+    else
+    begin
+      { No UxTheme handle in Classic mode. Use the same opaque GDI surface
+        as the themed legacy TBitBtn and keep its existing glyph/caption. }
+      R := DrawItemStruct.rcItem;
+      if not PaintLegacyPushButton(DrawItemStruct.hDC, R, Details.State, nil) then
+      begin
+        FCanvas.Brush.Color := clBtnFace;
+        FCanvas.FillRect(R);
+        FCanvas.Brush.Color := clBtnShadow;
+        FCanvas.FrameRect(R);
+      end;
+      InflateRect(R, -3, -3);
+    end;
 
     if Button = tbPushButtonPressed then
       Offset := Point(1, 0)

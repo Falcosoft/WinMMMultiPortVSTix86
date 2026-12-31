@@ -776,7 +776,7 @@ procedure NotebookHandlesNeeded(Notebook: TNotebook);
 
 implementation
 
-uses Consts;
+uses Consts, FSMPDarkMode;
 
 { Utility routines }
 
@@ -1211,7 +1211,10 @@ begin
 
     Pen.Width := 1;
 
-    Temp := (GetSysColor(COLOR_BTNFACE) - $282828) and $FFFFFF;
+    if DarkModeActive then
+      Temp := RGB(60, 64, 72)
+    else
+      Temp := (GetSysColor(COLOR_BTNFACE) - $282828) and $FFFFFF;
     {if FStyle = bsLowered then
     begin
       Color1 := Temp;  //falco
@@ -1427,11 +1430,20 @@ var
   Flags: Longint;
 
   procedure AdjustColors(Bevel: TPanelBevel);
+  var
+    HighlightColor, ShadowColor: TColor;
   begin
-    TopColor := clBtnHighlight;
-    if Bevel = bvLowered then TopColor := clBtnShadow;
-    BottomColor := clBtnShadow;
-    if Bevel = bvLowered then BottomColor := clBtnHighlight;
+    HighlightColor := clBtnHighlight;
+    ShadowColor := clBtnShadow;
+    if DarkModeActive then
+    begin
+      HighlightColor := RGB(60, 64, 72);
+      ShadowColor := RGB(20, 22, 25);
+    end;
+    TopColor := HighlightColor;
+    if Bevel = bvLowered then TopColor := ShadowColor;
+    BottomColor := ShadowColor;
+    if Bevel = bvLowered then BottomColor := HighlightColor;
   end;
 
 begin
@@ -2700,15 +2712,15 @@ begin
     FrameRect(Canvas.Handle, R, FrameBrush);
     DeleteObject(FrameBrush);
   end;
-  if csDesigning in ComponentState then
+  //if csDesigning in ComponentState then
     { Draw outline }
     with Canvas do
     begin
-      Pen.Style := psDot;
-      Pen.Mode := pmXor;
-      Pen.Color := XorColor;
-      Brush.Style := bsClear;
-      Rectangle(0, 0, ClientWidth, ClientHeight);
+      Pen.Style := psSolid;
+      Pen.Mode := pmWhite;
+      Pen.Color := clwhite;
+      Brush.Style := bsSolid;
+      Rectangle(ClientWidth div 2 - 12, 1, ClientWidth div 2 + 12, ClientHeight - 1);
     end;
   if Assigned(FOnPaint) then FOnPaint(Self);
 end;

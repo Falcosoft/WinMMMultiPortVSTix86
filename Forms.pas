@@ -16,6 +16,9 @@ interface
 uses Messages, Windows, SysUtils, Classes, Graphics, Menus, Controls, Imm,
   ActnList, MultiMon;
 
+var
+NoProcessMessage: boolean;
+
 procedure toClipboard(Format: Word; var Buffer; Size: Integer);
 function GetParamStrW(P: PWideChar; var Param: Widestring): PWideChar;
 function ParamStrW(Index: Integer): Widestring;
@@ -1201,7 +1204,8 @@ function ForegroundTask: Boolean;
 
 implementation
 
-uses ActiveX, Math, Printers, Consts, CommCtrl, FlatSB, StdActns;
+uses ActiveX, Math, Printers, Consts, CommCtrl, FlatSB, StdActns, FSMPDarkMode,
+  FSMPDarkMenus;
 
 var
   FocusMessages: Boolean = True;
@@ -1704,7 +1708,9 @@ procedure DeallocateHWnd(Wnd: HWND);
 var
   Instance: Pointer;
 begin
-  Instance := Pointer(GetWindowLong(Wnd, GWL_WNDPROC));
+  { A native subclass may replace the procedure of our menu owner window. }
+  Instance := Pointer(RemoveProp(Wnd, 'FSMP.MenuOwnerThunk'));
+  if Instance = nil then Instance := Pointer(GetWindowLong(Wnd, GWL_WNDPROC));
   DestroyWindow(Wnd);
   if Instance <> @DefWindowProc then
     FreeObjectInstance(Instance);
@@ -2572,8 +2578,8 @@ begin
     Style := Style or BorderStyles[FBorderStyle];
     if NewStyleControls and Ctl3D and (FBorderStyle = bsSingle) then
     begin
-      Style := Style and not WS_BORDER;
-      ExStyle := ExStyle or WS_EX_CLIENTEDGE;
+     // Style := Style and not WS_BORDER;
+     // ExStyle := ExStyle or WS_EX_CLIENTEDGE;
     end;
   end;
 end;
@@ -3617,6 +3623,10 @@ begin
   FMenu := Value;
   if Value <> nil then
     Value.FreeNotification(Self);
+  { DebugForm can acquire its menu after the initial menu-owner scan.
+    Register the form itself, not just the global VCL popup-list window. }
+  if (Value <> nil) and HandleAllocated and DarkModeLegacyAvailable then
+    InitializeDarkMenus(Handle);
   if (Value <> nil) and ((csDesigning in ComponentState) or
     (BorderStyle <> bsDialog)) then
   begin
@@ -3904,6 +3914,8 @@ begin
         SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE or
           SWP_NOSIZE or SWP_NOACTIVATE);
     end;
+  if (FMenu <> nil) and DarkModeLegacyAvailable then
+    InitializeDarkMenus(Handle);
 end;
 
 procedure TCustomForm.CreateWindowHandle(const Params: TCreateParams);
@@ -6853,12 +6865,12 @@ procedure TApplication.Minimize;
 begin
   if not IsIconic(FHandle) then
   begin
-    NormalizeTopMosts;
+   // NormalizeTopMosts;
     SetActiveWindow(FHandle);
     if (MainForm <> nil) and (ShowMainForm or MainForm.Visible) then
     begin
-      SetWindowPos(FHandle, MainForm.Handle, MainForm.Left, MainForm.Top,
-        MainForm.Width, 0, SWP_SHOWWINDOW);
+     // SetWindowPos(FHandle, MainForm.Handle, MainForm.Left, MainForm.Top,  //cause always on top problems when restored... 
+      //  MainForm.Width, 0, SWP_SHOWWINDOW);
       DefWindowProc(FHandle, WM_SYSCOMMAND, SC_MINIMIZE, 0);
     end
     else
@@ -6885,7 +6897,7 @@ begin
       FMainForm.WindowState := wsNormal;
       FMainForm.Show;
     end;
-    RestoreTopMosts;
+   // RestoreTopMosts;
     if Screen.ActiveControl <> nil then
       Windows.SetFocus(Screen.ActiveControl.Handle);
     if Assigned(FOnRestore) then
@@ -7078,6 +7090,7 @@ procedure TApplication.ProcessMessages;
 var
   Msg: TMsg;
 begin
+  if NoProcessMessage then exit;
   while ProcessMessage(Msg) do {loop}
     ;
 end;
@@ -7229,7 +7242,7 @@ begin
   if UseRightToLeftReading then
     Flags := Flags or MB_RTLREADING;
   try
-    Result := Windows.MessageBox(Handle, Text, Caption, Flags);
+    Result := FSMPMessageBox(Handle, Text, Caption, Flags);
   finally
     if MBMonitor <> AppMonitor then
       SetWindowPos(Handle, 0,

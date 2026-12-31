@@ -355,7 +355,7 @@ var
 
 implementation
 
-uses ExtCtrls, Consts, Printers, Dlgs;
+uses ExtCtrls, Consts, Printers, Dlgs, FSMPDarkMode;
 
 { Private globals }
 
@@ -506,6 +506,8 @@ end;
 
 procedure TCommonDialog.DoShow;
 begin
+  ApplyDarkCommonDialog(FHandle, (Self is TFontDialog) or (Self is TColorDialog),
+    Self is TOpenDialog);
   if Assigned(FOnShow) then FOnShow(Self);
 end;
 
@@ -559,9 +561,15 @@ var
   Include: Boolean;
 begin
   Message.Result := 0;
+  if Message.Msg = WM_FSMP_FILEVIEW_REFRESH then
+  begin
+    ApplyDarkFileDialogView(Handle);
+    Exit;
+  end;
   { If not ofOldStyleDialog then DoShow on CDN_INITDONE, not WM_INITDIALOG }
   if (Message.Msg = WM_INITDIALOG) and not (ofOldStyleDialog in Options) then Exit
   else if (Message.Msg = WM_NOTIFY) then
+  begin
     case (POFNotify(Message.LParam)^.hdr.code) of
       CDN_FILEOK:
         if not CanClose(POFNotify(Message.LParam)^.lpOFN^) then
@@ -590,6 +598,11 @@ begin
           Message.Result := Byte(Include);
         end;
     end;
+    if (POFNotify(Message.LParam)^.hdr.code = CDN_INITDONE) or
+      (POFNotify(Message.LParam)^.hdr.code = CDN_FOLDERCHANGE) or
+      (POFNotify(Message.LParam)^.hdr.code = CDN_TYPECHANGE) then
+      QueueDarkFileDialogView(Handle);
+  end;
   inherited WndProc(Message);
 end;
 
@@ -873,23 +886,32 @@ end;
     end;
   end;
 
+  function FileNameToAnsi(const FileName: WideString): TFileName;
+  var
+    Buffer: array[0..MAX_PATH] of WideChar;
+    ShortPathLength: DWORD;
+  begin
+    Result := FileName;
+    if GetFileAttributes(PChar(Result)) = $FFFFFFFF then
+    begin
+      ShortPathLength := GetShortPathNameW(PWideChar(FileName), Buffer,
+        SizeOf(Buffer) div SizeOf(WideChar));
+      { Missing files have no short path. Keep the original name on failure. }
+      if (ShortPathLength > 0) and
+        (ShortPathLength < SizeOf(Buffer) div SizeOf(WideChar)) then
+        Result := Buffer;
+    end;
+  end;
+
   procedure ExtractFileNamesW(P: PWideChar);
   var
     DirName, FileName: Widestring;
-    Buffer: array [0..MAX_PATH] of widechar;
   begin
     P := ExtractFileNameW(P, DirName);
     P := ExtractFileNameW(P, FileName);
     if FileName = '' then
     begin
-          FFileName := DirName;
-          if GetFileAttributes(pchar(FFileName)) = $FFFFFFFF then    //falco unicode
-          begin
-           GetShortPathNameW(PWideChar(DirName),Buffer, MAX_PATH);
-           DirName := Buffer;
-          end;
-
-      FFiles.Add(DirName)
+      FFiles.Add(FileNameToAnsi(DirName))
     end
     else
     begin
@@ -900,14 +922,7 @@ end;
           (FileName[2] <> ':') or (FileName[3] <> '\')) then
           FileName := DirName + FileName;
 
-          FFileName := FileName;
-          if GetFileAttributes(pchar(FFileName)) = $FFFFFFFF then    //falco unicode
-          begin
-           GetShortPathNameW(PWideChar(FileName),Buffer, MAX_PATH);
-           FileName := Buffer;
-          end;
-
-        FFiles.Add(FileName);
+        FFiles.Add(FileNameToAnsi(FileName));
         P := ExtractFileNameW(P, FileName);
       until FileName = '';
     end;
@@ -965,13 +980,7 @@ begin
       FFileName := FFiles[0];
     end else
     begin
-     // ExtractFileNameW(lpstrFile, FFileNameW);
-      FFileName := lpstrFile;
-      if GetFileAttributes(pchar(FFileName)) = $FFFFFFFF then   //falco unicode
-      begin
-       GetShortPathNameW(lpstrFile, lpstrFile, MAX_PATH);
-       FFileName := lpstrFile;
-      end;
+      FFileName := FileNameToAnsi(lpstrFile);
       FFiles.Add(FFileName);
     end;
   end
@@ -1007,8 +1016,8 @@ end;
 
 function TOpenDialog.GetFileName: TFileName;  //falco unicode
 var
-  Path: array[0..MAX_PATH] of Char;
   PathW: array[0..MAX_PATH] of WideChar;
+  Path: array[0..MAX_PATH] of Char absolute PathW;
 begin
   if NewStyleControls and (FHandle <> 0) then
   begin
@@ -1260,7 +1269,8 @@ begin
       Flags := Flags or CF_ENABLETEMPLATE;
       lpTemplateName := Template;
     end;
-    rgbColors := Font.Color;
+    { Resolve symbolic TColor values before passing an RGB value to Windows. }
+    rgbColors := ColorToRGB(Font.Color);
     lCustData := 0;
     lpfnHook := FontDialogHook;
     nSizeMin := FMinFontSize;
@@ -1956,7 +1966,30 @@ end;
 function MessageDlgPosHelp(const Msg: string; DlgType: TMsgDlgType;
   Buttons: TMsgDlgButtons; HelpCtx: Longint; X, Y: Integer;
   const HelpFileName: string): Integer;
+const
+  DialogIcons: array[TMsgDlgType] of UINT =
+    (MB_ICONWARNING, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, 0);
+var
+  Flags: UINT;
+  DialogCaption: string;
 begin
+  { D5 has no TTaskDialog component. Route compatible default-position dialogs
+    through the ANSI bridge; retain VCL forms for help/custom buttons/position. }
+  if DarkModeActive and (HelpCtx = 0) and (HelpFileName = '') and
+    (X < 0) and (Y < 0) and
+    ((Buttons = [mbOK]) or (Buttons = [mbOK, mbCancel]) or
+     (Buttons = [mbYes, mbNo])) then
+  begin
+    Flags := DialogIcons[DlgType];
+    if Buttons = [mbOK, mbCancel] then Flags := Flags or MB_OKCANCEL
+    else if Buttons = [mbYes, mbNo] then Flags := Flags or MB_YESNO;
+    if DlgType = mtCustom then DialogCaption := Application.Title
+    else DialogCaption := LoadResString(Captions[DlgType]);
+    { Application.MessageBox keeps its existing modal disable/focus handling.
+      Win32 IDs for these button sets equal their VCL modal-result values. }
+    Result := Application.MessageBox(PChar(Msg), PChar(DialogCaption), Flags);
+    Exit;
+  end;
   with CreateMessageDialog(Msg, DlgType, Buttons) do
     try
       HelpContext := HelpCtx;
@@ -1987,8 +2020,7 @@ end;
 
 { Input dialog }
 
-function InputQuery(const ACaption, APrompt: string;
-  var Value: string): Boolean;
+function InputQuery(const ACaption, APrompt: string; var Value: string): Boolean;
 var
   Form: TForm;
   Prompt: TLabel;
@@ -2000,6 +2032,7 @@ begin
   Form := TForm.Create(Application);
   with Form do
     try
+     // Scaled := false; //Falco!
       Canvas.Font := Font;
       DialogUnits := GetAveCharSize(Canvas);
       BorderStyle := bsDialog;

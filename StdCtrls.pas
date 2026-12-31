@@ -398,6 +398,7 @@ type
 
   TCustomComboBox = class(TWinControl)
   private
+    isSmoothScroll: BOOL;
     FItems: TStrings;
     FCanvas: TCanvas;
     FCharCase: TEditCharCase;
@@ -440,7 +441,7 @@ type
     function GetItemHeight: Integer;
     procedure SetItemHeight(Value: Integer);
     procedure SetMaxLength(Value: Integer);
-    procedure WMMouseWheel(var Message: TWMMouseWheel); message WM_MOUSEWHEEL; //falco
+   // procedure WMMouseWheel(var Message: TWMMouseWheel); message WM_MOUSEWHEEL; //falco
     procedure WMCreate(var Message: TWMCreate); message WM_CREATE;
     procedure WMEraseBkgnd(var Message: TWMEraseBkgnd); message WM_ERASEBKGND;
     procedure CMCancelMode(var Message: TCMCancelMode); message CM_CANCELMODE;
@@ -779,6 +780,7 @@ type
 
   TCustomListBox = class(TWinControl)
   private
+    isSmoothScroll: BOOL;
     FItems: TStrings;
     FBorderStyle: TBorderStyle;
     FCanvas: TCanvas;
@@ -1076,7 +1078,7 @@ type
 
 implementation
 
-uses Consts, ActnList, themes ;
+uses Consts, ActnList, themes, FSMPDarkMode, FSMPDarkMenus;
 
 const
   CB_SETMINVISIBLE = $1701; //falco!
@@ -1219,7 +1221,16 @@ begin
       else
         Box := tbGroupBoxDisabled;
       Details := ThemeServices.GetElementDetails(Box);
-      ThemeServices.DrawElement(Handle, Details, OuterRect);
+      if DarkModeActive then
+      begin
+        if Enabled then
+          Brush.Color := DarkModeSysColor(COLOR_BTNSHADOW)
+        else
+          Brush.Color := RGB(64, 64, 64);
+        FrameRect(OuterRect);
+      end
+      else
+        ThemeServices.DrawElement(Handle, Details, OuterRect);
 
       SelectClipRgn(Handle, 0);
       if Text <> '' then
@@ -1796,6 +1807,7 @@ begin
   if FPasswordChar <> #0 then
     SendMessage(Handle, EM_SETPASSWORDCHAR, Ord(FPasswordChar), 0);
   UpdateHeight;
+  RegisterDarkEditMenu(Handle);
 end;
 
 procedure TCustomEdit.DestroyWnd;
@@ -2304,17 +2316,17 @@ procedure TCustomComboBox.SetItemIndex(Value: Integer);
 var
   Len :integer;
   Res: Tsize;
-  Text: array[0..64] of char;
+  Text: array[0..128] of char;
 begin
   if GetItemIndex <> Value then
     SendMessage(Handle, CB_SETCURSEL, Value, 0);
 
-    Len := Perform(WM_GETTEXT, 64, Longint(@Text));
+    Len := Perform(WM_GETTEXT, Length(Text) - 1, Lparam(@Text));
     Res.cx := 0;
     GetTextExtentPoint32(TForm(Owner).canvas.Handle, Text, Len, Res);
 
-    if Res.cx > 134 then
-     Hint := copy(Text, 5, Len)
+    if Res.cx > Width - 23 then
+     Hint := copy(Text, 0, Len)
     else
      Hint :='';          //falco
 
@@ -2457,7 +2469,7 @@ var
 begin
   inherited CreateWnd;
   SendMessage(Handle, CB_LIMITTEXT, FMaxLength, 0);
-  SendMessage(Handle, CB_INITSTORAGE, 128, 128 * 20); //falco for speedup!
+ // SendMessage(Handle, CB_INITSTORAGE, 128, 128 * 20); //falco for speedup!
   if FSaveItems <> nil then
   begin
     FItems.Assign(FSaveItems);
@@ -2783,6 +2795,7 @@ begin
         FFocusChanged := False;
         DropDown;
         AdjustDropDown;
+        ApplyComboDropDownTheme(Handle);
         if FFocusChanged then
         begin
           PostMessage(Handle, WM_CANCELMODE, 0, 0);
@@ -2798,12 +2811,18 @@ begin
       end;
     CBN_SETFOCUS:
       begin
+        SystemParametersInfo(SPI_GETLISTBOXSMOOTHSCROLLING, 0, @isSmoothScroll,  0); //falco
+        SystemParametersInfo(SPI_SETLISTBOXSMOOTHSCROLLING, 0, pdword(0),  0);
+
         FIsFocused := True;
         FFocusChanged := True;
         SetIme;
       end;
     CBN_KILLFOCUS:
       begin
+        if isSmoothScroll then
+          SystemParametersInfo(SPI_SETLISTBOXSMOOTHSCROLLING, 0, pdword($FFFFFFFF),  0);  //falco
+
         FIsFocused := False;
         FFocusChanged := True;
         ResetIme;
@@ -2914,7 +2933,7 @@ begin
   end;
 end;
 
-procedure TCustomComboBox.WMMouseWheel(var Message: TWMMouseWheel);
+{procedure TCustomComboBox.WMMouseWheel(var Message: TWMMouseWheel);
 
   function Perform(Msg: Cardinal; WParam, LParam: Longint): Longint;
   var
@@ -2939,7 +2958,7 @@ begin
   end
   else
     inherited;
-end;
+end;  }
 
 { TButtonActionLink }
 
@@ -3901,6 +3920,16 @@ end;
 procedure TCustomListBox.CNCommand(var Message: TWMCommand);
 begin
   case Message.NotifyCode of
+    LBN_SETFOCUS:
+      begin
+        SystemParametersInfo(SPI_GETLISTBOXSMOOTHSCROLLING, 0, @isSmoothScroll,  0); //falco
+        SystemParametersInfo(SPI_SETLISTBOXSMOOTHSCROLLING, 0, pdword(0),  0);
+      end;
+    LBN_KILLFOCUS:
+      begin
+        if isSmoothScroll then
+          SystemParametersInfo(SPI_SETLISTBOXSMOOTHSCROLLING, 0, pdword($FFFFFFFF),  0);  //falco 
+      end;
     LBN_SELCHANGE:
       begin
         inherited Changed;

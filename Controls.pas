@@ -1564,7 +1564,7 @@ function Imm32NotifyIME(hImc: HIMC; dwAction, dwIndex, dwValue: DWORD): Boolean;
 
 implementation
 
-uses Consts, Forms, ActiveX;
+uses Consts, Forms, ActiveX, FSMPDarkMode, FSMPDarkMenus;
 
 var
   WindowAtom: TAtom;
@@ -5453,6 +5453,7 @@ begin
   UpdateBounds;
   Perform(WM_SETFONT, FFont.Handle, 1);
   if AutoSize then AdjustSize;
+  ApplyDarkMode(Self, FHandle);
 end;
 
 procedure TWinControl.CreateWindowHandle(const Params: TCreateParams);
@@ -5612,7 +5613,7 @@ begin
       WindowProc(Message);
     finally
       //FreeDeviceContexts;
-      //FreeMemoryContexts;     Falco: can cause memory/gdi leaks...
+      //FreeMemoryContexts; //Falco: can cause memory/gdi leaks...
     end;
   except
     Application.HandleException(Self);
@@ -5755,7 +5756,10 @@ begin
             Result := FBrush.Handle;
           end;
       else
-        Result := CallWindowProc(FDefWndProc, FHandle, Msg, WParam, LParam);
+        if Msg = WM_CONTEXTMENU then
+          Result := CallDarkEditContextMenu(FDefWndProc, FHandle, WParam, LParam)
+        else
+          Result := CallWindowProc(FDefWndProc, FHandle, Msg, WParam, LParam);
       end;
       if Msg = WM_SETTEXT then
         SendDockNotification(Msg, WParam, LParam);

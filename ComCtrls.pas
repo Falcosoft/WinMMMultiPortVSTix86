@@ -13,7 +13,7 @@ unit ComCtrls;
 interface
 
 uses Messages, Windows, SysUtils, CommCtrl, Classes, Controls, Forms,
-  Menus, Graphics, StdCtrls, ToolWin, ImgList, UxTheme ;
+  Menus, Graphics, StdCtrls, ToolWin, ImgList, UxTheme, themes;
 
 type
   THitTest = (htAbove, htBelow, htNowhere, htOnItem, htOnButton, htOnIcon,
@@ -596,6 +596,7 @@ type
     FLargeImages: TCustomImageList;
     FSmallImages: TCustomImageList;
     FStateImages: TCustomImageList;
+    FDarkHeaderImages: TCustomImageList;
     FDragImage: TDragImageList;
     FMultiSelect: Boolean;
     FSortType: TSortType;
@@ -618,6 +619,10 @@ type
     FHeaderInstance: Pointer;
     FDefHeaderProc: Pointer;
     FHeaderHandle: HWND;
+    FHeaderBuffer: TBitmap;
+    FHeaderHotItem: Integer;
+    FHeaderPaintLock: Integer;
+    FHeaderRedrawDisabled: Boolean;
     FAllocBy: Integer;
     FDragIndex: Integer;
     FLastDropTarget: TListItem;
@@ -631,6 +636,7 @@ type
     FLargeChangeLink: TChangeLink;
     FSmallChangeLink: TChangeLink;
     FStateChangeLink: TChangeLink;
+    FDarkHeaderChangeLink: TChangeLink;
     FSavedSort: TSortType;
     FReading: Boolean;
     FCanvasChanged: Boolean;
@@ -690,6 +696,8 @@ type
     function GetVisibleRowCount: Integer;
     function GetHoverTime: Integer;
     procedure HeaderWndProc(var Message: TMessage);
+    function GetDarkHeaderImageList: HIMAGELIST;
+    procedure SetDarkHeaderImages(Value: TCustomImageList);
     procedure ImageListChange(Sender: TObject);
     procedure RestoreChecks;
     procedure SaveChecks;
@@ -730,6 +738,7 @@ type
     procedure WMLButtonDown(var Message: TWMLButtonDown); message WM_LBUTTONDOWN;
     procedure WMNotify(var Message: TWMNotify); message WM_NOTIFY;
     procedure WMParentNotify(var Message: TWMParentNotify); message WM_PARENTNOTIFY;
+    procedure WMEraseBkgnd(var Message: TWMEraseBkgnd); message WM_ERASEBKGND;
     procedure WMPaint(var Message: TWMPaint); message WM_PAINT;
     procedure WMWindowPosChanged(var Message: TWMWindowPosChanged); message WM_WINDOWPOSCHANGED;
     procedure CNDrawItem(var Message: TWMDrawItem); message CN_DRAWITEM;
@@ -822,6 +831,8 @@ type
     property StateImages: TCustomImageList read FStateImages write SetStateImages;
     property ViewStyle: TViewStyle read FViewStyle write SetViewStyle default vsIcon;
   public
+    GlobMemDC: HDC;
+    property DarkHeaderImages: TCustomImageList read FDarkHeaderImages write SetDarkHeaderImages;
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
     function AlphaSort: Boolean;
@@ -1028,6 +1039,7 @@ type
     procedure BeginUpdate; virtual;
     procedure EndUpdate; virtual;
     function GetActionLinkClass: TControlActionLinkClass; override;
+    procedure CMMouseLeave(var Message: TMessage); message cm_MouseLeave;
     procedure MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
     procedure MouseMove(Shift: TShiftState; X, Y: Integer); override;
     procedure MouseUp(Button: TMouseButton; Shift: TShiftState;
@@ -1315,17 +1327,19 @@ procedure CheckToolMenuDropdown(ToolButton: TToolButton);
 
 implementation
 
-uses Printers, Consts, ComStrs, ActnList, StdActns;
+uses Printers, Consts, ComStrs, ActnList, StdActns, unitMidiGlobals, FSMPDarkMode; // because of wine detection;
 
 const
   SectionSizeArea = 8;
   ShellDllName = 'shell32.dll';
   ComCtlDllName = 'comctl32.dll';
+  WineDetect: Boolean = false;
 
 var
   ShellModule: THandle;
   FRichEditModule: THandle;
   ComCtlVersion: Integer;
+
 
 function InitCommonControl(CC: Integer): Boolean;
 var
@@ -2607,6 +2621,7 @@ begin
   FSubItems := TSubItems.Create(Self);
   FOverlayIndex := -1;
   FStateIndex := -1;
+  FImageIndex := -1;
 end;
 
 destructor TListItem.Destroy;
@@ -3316,6 +3331,7 @@ constructor TCustomListView.Create(AOwner: TComponent);
 begin
   inherited Create(AOwner);
   ControlStyle := ControlStyle - [csCaptureMouse] + [csDisplayDragImage, csReflector];
+  DoubleBuffered := True;    //falco
   Width := 250;
   Height := 150;
   BorderStyle := bsSingle;
@@ -3339,12 +3355,15 @@ begin
   FDragImage := TDragImageList.CreateSize(32, 32);
   FEditInstance := MakeObjectInstance(EditWndProc);
   FHeaderInstance := MakeObjectInstance(HeaderWndProc);
+  FHeaderHotItem := -1;
   FLargeChangeLink := TChangeLink.Create;
   FLargeChangeLink.OnChange := ImageListChange;
   FSmallChangeLink := TChangeLink.Create;
   FSmallChangeLink.OnChange := ImageListChange;
   FStateChangeLink := TChangeLink.Create;
   FStateChangeLink.OnChange := ImageListChange;
+  FDarkHeaderChangeLink := TChangeLink.Create;
+  FDarkHeaderChangeLink.OnChange := ImageListChange;
 end;
 
 destructor TCustomListView.Destroy;
@@ -3366,7 +3385,9 @@ begin
   FLargeChangeLink.Free;
   FSmallChangeLink.Free;
   FStateChangeLink.Free;
+  FDarkHeaderChangeLink.Free;
   FCanvas.Free;
+  FHeaderBuffer.Free;
   inherited Destroy;
 end;
 
@@ -3411,6 +3432,8 @@ begin
 end;
 
 procedure TCustomListView.CreateWnd;
+var
+  HeaderWnd: HWND;
 
   procedure ReadCols;
   var
@@ -3431,7 +3454,7 @@ procedure TCustomListView.CreateWnd;
 
 begin
   inherited CreateWnd;
-  if Win32MajorVersion >= 6 then SetWindowTheme(Handle, 'explorer', nil);
+  if (Win32MajorVersion >= 6) and (not Winedetect) then SetWindowTheme(Handle, 'explorer', nil);
   ResetExStyles;
   SetTextBKColor(Color);
   SetTextColor(Font.Color);
@@ -3462,6 +3485,18 @@ begin
   if (StateImages <> nil) and StateImages.HandleAllocated then
     SetImageList(StateImages.Handle, LVSIL_STATE);
   DoAutoSize;
+  ApplyDarkMode(Self, Handle);
+  { Identify the actual native header explicitly instead of assuming that
+    the first WM_PARENTNOTIFY child was the header. }
+  HeaderWnd := SendMessage(Handle, $101F, 0, 0); { LVM_GETHEADER }
+  if (HeaderWnd <> 0) and (HeaderWnd <> FHeaderHandle) then
+  begin
+    if IsWindow(FHeaderHandle) and (FDefHeaderProc <> nil) then
+      SetWindowLong(FHeaderHandle, GWL_WNDPROC, Longint(FDefHeaderProc));
+    FHeaderHandle := HeaderWnd;
+    FDefHeaderProc := Pointer(GetWindowLong(FHeaderHandle, GWL_WNDPROC));
+    SetWindowLong(FHeaderHandle, GWL_WNDPROC, Longint(FHeaderInstance));
+  end;
 end;
 
 procedure TCustomListView.DestroyWnd;
@@ -3484,6 +3519,11 @@ procedure TCustomListView.ImageListChange(Sender: TObject);
 var
   ImageHandle: HImageList;
 begin
+  if Sender = FDarkHeaderImages then
+  begin
+    if IsWindow(FHeaderHandle) then InvalidateRect(FHeaderHandle, nil, False);
+    Exit;
+  end;
   if HandleAllocated then
   begin
     if TCustomImageList(Sender).HandleAllocated then
@@ -3505,10 +3545,74 @@ begin
     if AComponent = LargeImages then LargeImages := nil;
     if AComponent = SmallImages then SmallImages := nil;
     if AComponent = StateImages then StateImages := nil;
+    if AComponent = FDarkHeaderImages then DarkHeaderImages := nil;
   end;
 end;
 
+function TCustomListView.GetDarkHeaderImageList: HIMAGELIST;
+begin
+  Result := 0;
+  if FDarkHeaderImages <> nil then Result := FDarkHeaderImages.Handle;
+end;
+
+procedure TCustomListView.SetDarkHeaderImages(Value: TCustomImageList);
+begin
+  if Value = FDarkHeaderImages then Exit;
+  if FDarkHeaderImages <> nil then
+    FDarkHeaderImages.UnRegisterChanges(FDarkHeaderChangeLink);
+  FDarkHeaderImages := Value;
+  if FDarkHeaderImages <> nil then
+  begin
+    FDarkHeaderImages.RegisterChanges(FDarkHeaderChangeLink);
+    FDarkHeaderImages.FreeNotification(Self);
+  end;
+  if IsWindow(FHeaderHandle) then InvalidateRect(FHeaderHandle, nil, False);
+end;
+
+const
+  WM_FSMP_XP_PLAYLIST_REFRESH = WM_APP + $470;
+
+function XPPlaylistHeaderMode(List: TCustomListView): Boolean;
+begin
+  Result := (Win32MajorVersion = 5) and (List.Name = 'lvPlaylist') and
+    DarkModeActive;
+end;
+
 procedure TCustomListView.HeaderWndProc(var Message: TMessage);
+var
+  PS: TPaintStruct;
+  DC: HDC;
+  DarkHeader, LockNativeRedraw, NeedRepaint, XPInput: Boolean;
+  NewHotItem: Integer;
+  Hit: THDHitTestInfo;
+
+  function PaintBufferedHeader(Target: HDC): Boolean;
+  var
+    R: TRect;
+    W, H: Integer;
+  begin
+    Result := False;
+    if Target = 0 then Exit;
+    Windows.GetClientRect(FHeaderHandle, R);
+    W := R.Right - R.Left;
+    H := R.Bottom - R.Top;
+    if (W <= 0) or (H <= 0) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    if FHeaderBuffer = nil then
+    begin
+      FHeaderBuffer := TBitmap.Create;
+      FHeaderBuffer.PixelFormat := pf32bit;
+    end;
+    if FHeaderBuffer.Width <> W then FHeaderBuffer.Width := W;
+    if FHeaderBuffer.Height <> H then FHeaderBuffer.Height := H;
+    if PaintDarkHeader(FHeaderHandle, FHeaderBuffer.Canvas.Handle,
+      GetDarkHeaderImageList) then
+      Result := BitBlt(Target, 0, 0, W, H, FHeaderBuffer.Canvas.Handle,
+        0, 0, SRCCOPY);
+  end;
 
   procedure UpdateColumnOrder;
   var
@@ -3529,28 +3633,154 @@ procedure TCustomListView.HeaderWndProc(var Message: TMessage);
   end;
 
 begin
+  LockNativeRedraw := False;
+  NeedRepaint := False;
   try
-    with Message do
+    { Track the caller's redraw setting separately from our temporary lock.
+      In particular, do not enable painting during a list-view batch update. }
+    if Message.Msg = WM_SETREDRAW then
     begin
-      case Msg of
-        WM_CAPTURECHANGED:
-          if FUpdatingColumnOrder then UpdateColumnOrder;
-        WM_NCHITTEST:
-          with TWMNCHitTest(Message) do
-            if csDesigning in ComponentState then
+      FHeaderRedrawDisabled := Message.WParam = 0;
+      Message.Result := CallWindowProc(FDefHeaderProc, FHeaderHandle,
+        Message.Msg, Message.WParam, Message.LParam);
+      if not FHeaderRedrawDisabled and DarkModeActive and
+        (not DarkModeNativeActive or ThemeServices.ThemesEnabled) then
+        InvalidateRect(FHeaderHandle, nil, False);
+      Exit;
+    end;
+
+    { The legacy header is already drawn entirely with GDI. }
+    DarkHeader := DarkModeActive and (not DarkModeNativeActive or
+      ThemeServices.ThemesEnabled);
+    if DarkHeader then
+    begin
+      case Message.Msg of
+        WM_ERASEBKGND:
+          begin
+            Message.Result := 1;
+            Exit;
+          end;
+        WM_PAINT:
+          begin
+            if FHeaderRedrawDisabled or (FHeaderPaintLock <> 0) then
             begin
-              Result := Windows.HTTRANSPARENT;
+              Message.Result := 0;
               Exit;
             end;
-        WM_NCDESTROY:
+            DC := HDC(Message.WParam);
+            if DC <> 0 then
+            begin
+              if PaintBufferedHeader(DC) then
+              begin
+                Message.Result := 0;
+                Exit;
+              end;
+            end
+            else
+            begin
+              DC := BeginPaint(FHeaderHandle, PS);
+              try
+                if not PaintBufferedHeader(DC) then
+                  CallWindowProc(FDefHeaderProc, FHeaderHandle, WM_PRINTCLIENT,
+                    Longint(DC), 4); { PRF_CLIENT }
+              finally
+                EndPaint(FHeaderHandle, PS);
+              end;
+              Message.Result := 0;
+              Exit;
+            end;
+          end;
+        WM_PRINTCLIENT:
+          if PaintBufferedHeader(HDC(Message.WParam)) then
           begin
-            Result := CallWindowProc(FDefHeaderProc, FHeaderHandle, Msg, WParam, LParam);
-            FHeaderHandle := 0;
-            FDefHeaderProc := nil;
+            Message.Result := 0;
             Exit;
           end;
       end;
-      Result := CallWindowProc(FDefHeaderProc, FHeaderHandle, Msg, WParam, LParam);
+
+      case Message.Msg of
+        WM_MOUSEMOVE:
+          begin
+            FillChar(Hit, SizeOf(Hit), 0);
+            Hit.Point := SmallPointToPoint(TWMMouse(Message).Pos);
+            NewHotItem := SendMessage(FHeaderHandle, $1206, 0, Longint(@Hit));
+            NeedRepaint := (NewHotItem <> FHeaderHotItem) or
+              (GetCapture = FHeaderHandle);
+            FHeaderHotItem := NewHotItem;
+          end;
+        $02A3: { WM_MOUSELEAVE }
+          begin
+            NeedRepaint := FHeaderHotItem <> -1;
+            FHeaderHotItem := -1;
+          end;
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_CAPTURECHANGED,
+        WM_SIZE, WM_ENABLE, WM_SETFONT, $031A, { WM_THEMECHANGED }
+        $1201, $1202, $1204, $1208, $120A, $120C, $1212, $1216:
+          { HDM_INSERTITEM A/W, DELETEITEM, SETITEM A/W, SETIMAGELIST,
+            SETORDERARRAY and SETBITMAPMARGIN. Read-only queries are excluded. }
+          NeedRepaint := True;
+      end;
+
+      { XP's header can track a click inside the native mouse handler.
+        Temporarily setting WM_SETREDRAW=0 there also affects its visibility
+        and can delay sorting/painting until the next mouse move. Keep
+        the usual redraw lock for passive hover and explicit HDM changes,
+        but not during XP playlist click/drag tracking. }
+      XPInput := XPPlaylistHeaderMode(Self) and
+        ((Message.Msg = WM_LBUTTONDOWN) or (Message.Msg = WM_LBUTTONUP) or
+         (Message.Msg = WM_LBUTTONDBLCLK) or (Message.Msg = WM_CAPTURECHANGED) or
+         (Message.Msg = WM_CANCELMODE) or
+         ((Message.Msg = WM_MOUSEMOVE) and
+          ((GetCapture = FHeaderHandle) or (GetKeyState(VK_LBUTTON) < 0))));
+      { The native header can draw directly during updates, before WM_PAINT.
+        Suppress those intermediate frames, then schedule one buffered repaint.
+        Do not toggle a hidden header's visibility or undo an external lock. }
+      if not XPInput and (NeedRepaint or (Message.Msg = WM_MOUSEMOVE) or
+        (Message.Msg = $02A3)) and not FHeaderRedrawDisabled and
+        (FHeaderPaintLock = 0) and IsWindowVisible(FHeaderHandle) then
+      begin
+        Inc(FHeaderPaintLock);
+        LockNativeRedraw := True;
+      end;
+    end;
+
+    try
+      if LockNativeRedraw then
+        CallWindowProc(FDefHeaderProc, FHeaderHandle, WM_SETREDRAW, 0, 0);
+      with Message do
+      begin
+        case Msg of
+          WM_CAPTURECHANGED:
+            if FUpdatingColumnOrder then UpdateColumnOrder;
+          WM_NCHITTEST:
+            with TWMNCHitTest(Message) do
+              if csDesigning in ComponentState then
+              begin
+                Result := Windows.HTTRANSPARENT;
+                Exit;
+              end;
+          WM_NCDESTROY:
+            begin
+              Result := CallWindowProc(FDefHeaderProc, FHeaderHandle, Msg, WParam, LParam);
+              FHeaderHandle := 0;
+              FDefHeaderProc := nil;
+              FHeaderHotItem := -1;
+              FHeaderRedrawDisabled := False;
+              Exit;
+            end;
+        end;
+        Result := CallWindowProc(FDefHeaderProc, FHeaderHandle, Msg, WParam, LParam);
+      end;
+    finally
+      if LockNativeRedraw then
+      begin
+        Dec(FHeaderPaintLock);
+        if IsWindow(FHeaderHandle) and not FHeaderRedrawDisabled then
+          CallWindowProc(FDefHeaderProc, FHeaderHandle, WM_SETREDRAW, 1, 0);
+      end;
+      if DarkHeader and NeedRepaint and IsWindow(FHeaderHandle) and
+        not FHeaderRedrawDisabled and (FHeaderPaintLock = 0) then
+        InvalidateRect(FHeaderHandle, nil, False);
     end;
   except
     Application.HandleException(Self);
@@ -3588,6 +3818,35 @@ begin
   ListView_RedrawItems(Handle, FirstIndex, LastIndex);
 end;
 
+function XPPlaylistGrid(List: TCustomListView): Boolean;
+begin
+  Result := (Win32MajorVersion = 5) and (List.Name = 'lvPlaylist') and
+    DarkModeActive and List.GridLines and (List.ViewStyle = vsReport);
+end;
+
+procedure SyncXPPlaylistGrid(List: TCustomListView);
+var
+  Styles, Wanted, Reported: Longint;
+begin
+  if (Win32MajorVersion <> 5) or (List.Name <> 'lvPlaylist') or
+    not List.HandleAllocated then Exit;
+  { Clear the real native style through the ordinary VCL message path.
+    Use the complete style mask, also supported by old comctl32.
+    GridLines itself remains unchanged and is restored in light mode. }
+  Styles := List.Perform($1037, 0, 0); { LVM_GETEXTENDEDLISTVIEWSTYLE }
+  Wanted := Styles and not LVS_EX_GRIDLINES;
+  if List.GridLines and not XPPlaylistGrid(List) then
+    Wanted := Wanted or LVS_EX_GRIDLINES;
+  { Also synchronize the DLL's optional logical gridline state, then
+    verify the actual style through Perform (which bypasses the subclass).
+    This makes the VCL the only grid painter on XP. }
+  Reported := SendMessage(List.Handle, $1037, 0, 0);
+  if Reported <> Wanted then
+    SendMessage(List.Handle, $1036, 0, Wanted);
+  if List.Perform($1037, 0, 0) <> Wanted then
+    List.Perform($1036, 0, Wanted); { LVM_SETEXTENDEDLISTVIEWSTYLE }
+end;
+
 procedure TCustomListView.ResetExStyles;
 var
   Styles: DWORD;
@@ -3603,7 +3862,7 @@ begin
     end;
     Styles := LVS_EX_SUBITEMIMAGES or LVS_EX_INFOTIP;
     if FCheckboxes then Styles := LVS_EX_CHECKBOXES;
-    if FGridLines then Styles := Styles or LVS_EX_GRIDLINES;
+    if FGridLines and not XPPlaylistGrid(Self) then Styles := Styles or LVS_EX_GRIDLINES;
     if FHotTrack then Styles := Styles or LVS_EX_TRACKSELECT;
     if FRowSelect then Styles := Styles or LVS_EX_FULLROWSELECT;
     if FFlatScrollBars then Styles := Styles or LVS_EX_FLATSB;
@@ -3788,9 +4047,14 @@ begin
 end;
 
 procedure TCustomListView.SetTextBkColor(Value: TColor);
+var
+  BackgroundColor: COLORREF;
 begin
-  ListView_SetTextBkColor(Handle, ColorToRGB(Color));
-  ListView_SetBkColor(Handle, ColorToRGB(Color));
+  { CreateWnd and CM_COLORCHANGED also pass through this setter. Keep the
+    playlist palette when VCL restores its native colors after handle creation. }
+  BackgroundColor := DarkModeListBackground(Self, ColorToRGB(Color));
+  ListView_SetTextBkColor(Handle, BackgroundColor);
+  ListView_SetBkColor(Handle, BackgroundColor);
 end;
 
 procedure TCustomListView.SetAllocBy(Value: Integer);
@@ -3836,6 +4100,8 @@ begin
               else if (Col.MaxWidth > 0) and (Col.MaxWidth <= cxy) then
                 cxy := Col.MaxWidth;
               Col.Width := cxy;
+             if (Win32MajorVersion >= 6) and ThemeServices.ThemesAvailable and ThemeServices.ThemesEnabled then
+              invalidate;        //falco: clear overdraw at end of column resize
             end;
         HDN_ENDDRAG:
           FUpdatingColumnOrder := True;
@@ -4180,7 +4446,7 @@ begin
             if SubItem and (PNMLVCustomDraw(NMHdr)^.iSubItem = 0) then Exit;
             FillChar(TmpItem, SizeOf(TmpItem), 0);
             TmpItem.iItem := dwItemSpec;
-            if dwDrawStage and CDDS_ITEMPREPAINT <> 0 then
+            if (dwDrawStage and CDDS_ITEMPREPAINT) = CDDS_ITEMPREPAINT then
             begin
               try
                 FCanvas.Handle := hdc;
@@ -4238,7 +4504,7 @@ begin
                   Result := Result or CDRF_NOTIFYPOSTERASE;
               end;
             end
-            else if dwDrawStage and CDDS_ITEMPOSTPAINT <> 0 then
+            else if (dwDrawStage and CDDS_ITEMPOSTPAINT) = CDDS_ITEMPOSTPAINT then
             begin
               if SubItem then
                 CustomDrawSubItem(GetItem(TmpItem),
@@ -4248,7 +4514,7 @@ begin
                 CustomDrawItem(GetItem(TmpItem),
                   TCustomDrawState(Word(uItemState)), cdPostPaint);
             end
-            else if dwDrawStage and CDDS_ITEMPREERASE <> 0 then
+            else if (dwDrawStage and CDDS_ITEMPREERASE) = CDDS_ITEMPREERASE then
             begin
               if SubItem then
                 CustomDrawSubItem(GetItem(TmpItem),
@@ -4258,7 +4524,7 @@ begin
                 CustomDrawItem(GetItem(TmpItem),
                   TCustomDrawState(Word(uItemState)), cdPreErase);
             end
-            else if dwDrawStage and CDDS_ITEMPOSTERASE <> 0 then
+            else if (dwDrawStage and CDDS_ITEMPOSTERASE) = CDDS_ITEMPOSTERASE then
             begin
               if SubItem then
                 CustomDrawSubItem(GetItem(TmpItem),
@@ -4415,7 +4681,14 @@ end;
 
 procedure TCustomListView.ColClick(Column: TListColumn);
 begin
-  if Assigned(FOnColumnClick) then FOnColumnClick(Self, Column);
+  if Assigned(FOnColumnClick) then
+  begin
+    FOnColumnClick(Self, Column);
+    { Run after the native header/list notification and sorting callbacks
+      have unwound, not inside the native header's tracking paint. }
+    if XPPlaylistHeaderMode(Self) and HandleAllocated then
+      PostMessage(Handle, WM_FSMP_XP_PLAYLIST_REFRESH, 0, 0);
+  end;
 end;
 
 procedure TCustomListView.ColRightClick(Column: TListColumn; Point: TPoint);
@@ -4502,8 +4775,103 @@ begin
     Result := nil;
 end;
 
-procedure TCustomListView.WndProc(var Message: TMessage);
+{ The ListView occasionally treats its native vertical scrollbar as
+  client area. The trace showed WM_LBUTTONDOWN rather than WM_NCLBUTTONDOWN
+  over all three scrollbar parts, despite a valid range and geometry. Only
+  correct the erroneous HTCLIENT result, using the native bar rectangle. }
+type
+  TPlaylistScrollBarInfo = packed record
+    cbSize: DWORD;
+    rcScrollBar: TRect;
+    dxyLineButton: Integer;
+    xyThumbTop: Integer;
+    xyThumbBottom: Integer;
+    reserved: Integer;
+    rgstate: array[0..5] of DWORD;
+  end;
+  TPlaylistGetScrollBarInfo = function(Wnd: HWND; idObject: Longint;
+    var Info: TPlaylistScrollBarInfo): BOOL; stdcall;
+
+var
+  PlaylistGetScrollBarInfo: TPlaylistGetScrollBarInfo;
+  PlaylistBarApiChecked: Boolean;
+  PlaylistHitChecking: Boolean;
+
+function PlaylistVScrollHit(List: TCustomListView; const P: TPoint): Boolean;
+const
+  ObjIdVScroll = -5;
+  BarUnavailable = $00000001;
+  BarInvisible = $00008000;
+  BarOffscreen = $00010000;
+var
+  Wnd: HWND;
+  Module: HMODULE;
+  Info: TPlaylistScrollBarInfo;
+  WindowRect: TRect;
 begin
+  Result := False;
+  { Native ListView issue, independent of OS version and dark mode.
+    Resolve the optional API at runtime to preserve older Windows support. }
+  if Winedetect or (List.Name <> 'lvPlaylist') or (List.ViewStyle <> vsReport) or
+    (csDesigning in List.ComponentState) or not List.HandleAllocated or
+    PlaylistHitChecking then Exit;
+  if GetCapture <> 0 then Exit; { never interfere with a current drag }
+  Wnd := List.Handle;
+  if not IsWindowVisible(Wnd) or not IsWindowEnabled(Wnd) or
+    ((GetWindowLong(Wnd, GWL_STYLE) and WS_VSCROLL) = 0) then Exit;
+  if not PlaylistBarApiChecked then
+  begin
+    PlaylistBarApiChecked := True;
+    Module := GetModuleHandle('user32.dll');
+    if Module <> 0 then
+      @PlaylistGetScrollBarInfo := GetProcAddress(Module, 'GetScrollBarInfo');
+  end;
+  if not Assigned(PlaylistGetScrollBarInfo) then Exit;
+  PlaylistHitChecking := True;
+  try
+    FillChar(Info, SizeOf(Info), 0);
+    Info.cbSize := SizeOf(Info);
+    if not PlaylistGetScrollBarInfo(Wnd, ObjIdVScroll, Info) then Exit;
+    if (Info.rgstate[0] and (BarUnavailable or BarInvisible or BarOffscreen)) <> 0 then Exit;
+    if not PtInRect(Info.rcScrollBar, P) then Exit;
+    { Reject implausible geometry. Do not compare with the client rectangle:
+      the bug is precisely that the native hit test sometimes treats this
+      scrollbar area as client area. }
+    if not GetWindowRect(Wnd, WindowRect) then Exit;
+    if (Info.rcScrollBar.Left < WindowRect.Left) or
+      (Info.rcScrollBar.Top < WindowRect.Top) or
+      (Info.rcScrollBar.Right > WindowRect.Right) or
+      (Info.rcScrollBar.Bottom > WindowRect.Bottom) then Exit;
+    Result := True;
+  finally
+    PlaylistHitChecking := False;
+  end;
+end;
+
+procedure TCustomListView.WndProc(var Message: TMessage);
+var
+  P: TPoint;
+begin
+  if Message.Msg = WM_FSMP_XP_PLAYLIST_REFRESH then
+  begin
+    Message.Result := 0;
+    if XPPlaylistHeaderMode(Self) and HandleAllocated and
+      IsWindowVisible(Handle) and (Items.FUpdateCount = 0) and
+      not Items.FNoRedraw and not FHeaderRedrawDisabled and
+      (FHeaderPaintLock = 0) then
+    begin
+      { An explicit full buffered repaint is needed on XP after sorting.
+        Do not erase in a separate pass or repaint an externally locked list.
+        Repaint the header last so the sort/image glyphs cannot be overwritten
+        by the native list-view's own paint. }
+      RedrawWindow(Handle, nil, 0, RDW_INVALIDATE or RDW_UPDATENOW or
+        RDW_NOERASE or RDW_NOCHILDREN);
+      if IsWindow(FHeaderHandle) and IsWindowVisible(FHeaderHandle) then
+        RedrawWindow(FHeaderHandle, nil, 0, RDW_INVALIDATE or RDW_UPDATENOW or
+          RDW_NOERASE or RDW_NOCHILDREN);
+    end;
+    Exit;
+  end;
   if not (csDesigning in ComponentState) and ((Message.Msg = WM_LBUTTONDOWN) or
     (Message.Msg = WM_LBUTTONDBLCLK)) and not Dragging and (DragMode = dmAutomatic) then
   begin
@@ -4516,6 +4884,16 @@ begin
   else if not (((Message.Msg = WM_PAINT) or (Message.Msg = WM_ERASEBKGND)) and
     Items.FNoRedraw) then
     inherited WndProc(Message);
+
+  { Let the VCL/native procedure do the normal hit test first. Preserve
+    every other hit-test result and all native scrolling/capture logic. }
+  if (Message.Msg = WM_NCHITTEST) and (Message.Result = Windows.HTCLIENT) then
+  begin
+    P.X := SmallInt(LoWord(Message.LParam));
+    P.Y := SmallInt(HiWord(Message.LParam));
+    if PlaylistVScrollHit(Self, P) then
+      Message.Result := Windows.HTVSCROLL;
+  end;
 end;
 
 procedure TCustomListView.DoStartDrag(var DragObject: TDragObject);
@@ -5273,9 +5651,154 @@ begin
   end;
 end;
 
-procedure TCustomListView.WMPaint(var Message: TWMPaint);
+procedure TCustomListView.WMEraseBkgnd(var Message: TWMEraseBkgnd);
+var
+  DefaultColor, BackgroundColor: COLORREF;
+  BackgroundBrush: HBRUSH;
 begin
-  inherited;
+  DefaultColor := ColorToRGB(Color);
+  BackgroundColor := DarkModeListBackground(Self, DefaultColor);
+  if BackgroundColor = DefaultColor then
+  begin
+    inherited;
+    Exit;
+  end;
+  { Match TWinControl's double-buffering rule, but clear the buffer with the
+    playlist background rather than its unchanged clWindow VCL brush. Native
+    list painting can leave the number/image margin showing this erase color. }
+  if not FDoubleBuffered or
+    (TMessage(Message).wParam = TMessage(Message).lParam) then
+  begin
+    BackgroundBrush := CreateSolidBrush(BackgroundColor);
+    if BackgroundBrush = 0 then
+    begin
+      inherited;
+      Exit;
+    end;
+    try
+      Windows.FillRect(Message.DC, ClientRect, BackgroundBrush);
+    finally
+      DeleteObject(BackgroundBrush);
+    end;
+  end;
+  Message.Result := 1;
+end;
+
+procedure PaintXPPlaylistGrid(List: TCustomListView; DC: HDC);
+var
+  Header: HWND;
+  Body, R, Clip, Line: TRect;
+  I, Count, Y, RowHeight, Saved: Integer;
+  Brush: HBRUSH;
+begin
+  if (DC = 0) or not XPPlaylistGrid(List) then Exit;
+  Header := List.Perform($101F, 0, 0); { LVM_GETHEADER }
+  if Header = 0 then Exit;
+  Body := List.ClientRect;
+  if IsWindowVisible(Header) and GetWindowRect(Header, R) then
+  begin
+    MapWindowPoints(0, List.Handle, PPoint(@R)^, 2);
+    if R.Bottom > Body.Top then Body.Top := R.Bottom;
+  end;
+  if (Body.Right <= Body.Left) or (Body.Bottom <= Body.Top) then Exit;
+  if GetClipBox(DC, Clip) = ERROR then Exit;
+  Saved := SaveDC(DC);
+  if Saved = 0 then Exit;
+  try
+    IntersectClipRect(DC, Body.Left, Body.Top, Body.Right, Body.Bottom);
+    Brush := CreateSolidBrush(RGB(60, 64, 72));
+    if Brush = 0 then Exit;
+    try
+      { XP draws its grid even below the final item. Use the actual report
+        row height and first visible row origin, then extend the same
+        spacing across the empty portion without querying every item. }
+      if List.Perform($1004, 0, 0) > 0 then { LVM_GETITEMCOUNT }
+      begin
+        I := List.Perform($1027, 0, 0); { LVM_GETTOPINDEX }
+        R.Left := LVIR_BOUNDS;
+        if List.Perform($100E, I, Longint(@R)) <> 0 then { LVM_GETITEMRECT }
+        begin
+          RowHeight := R.Bottom - R.Top;
+          if RowHeight > 0 then
+          begin
+            Y := R.Bottom - 1;
+            while Y < Body.Top do Inc(Y, RowHeight);
+            while Y < Body.Bottom do
+            begin
+              if (Y >= Clip.Top) and (Y < Clip.Bottom) then
+              begin
+                Line := Rect(Body.Left, Y, Body.Right, Y + 1);
+                Windows.FillRect(DC, Line, Brush);
+              end;
+              Inc(Y, RowHeight);
+            end;
+          end;
+        end;
+      end;
+      { Native header item bounds also handle reordered columns and
+        horizontal scrolling. Draw only the one-pixel separators. }
+      Count := SendMessage(Header, $1200, 0, 0); { HDM_GETITEMCOUNT }
+      for I := 0 to Count - 1 do
+        if SendMessage(Header, $1207, I, Longint(@R)) <> 0 then { HDM_GETITEMRECT }
+        begin
+          MapWindowPoints(Header, List.Handle, PPoint(@R)^, 2);
+          Y := R.Right - 1;
+          if (R.Right > R.Left) and (Y >= Body.Left) and (Y < Body.Right) and
+            (Y >= Clip.Left) and (Y < Clip.Right) then
+          begin
+            Line := Rect(Y, Body.Top, Y + 1, Body.Bottom);
+            Windows.FillRect(DC, Line, Brush);
+          end;
+        end;
+    finally
+      DeleteObject(Brush);
+    end;
+  finally
+    RestoreDC(DC, Saved);
+  end;
+end;
+
+procedure TCustomListView.WMPaint(var Message: TWMPaint);
+var
+  DC, MemDC: HDC;
+  MemBitmap, OldBitmap: HBITMAP;
+  PS: TPaintStruct;
+begin
+  SyncXPPlaylistGrid(Self);
+  if (not FDoubleBuffered and not XPPlaylistGrid(Self)) or (Message.DC <> 0) then
+  begin
+    if not (csCustomPaint in ControlState) and (ControlCount = 0) then
+      inherited
+    else
+      PaintHandler(Message);
+    if Message.DC <> 0 then PaintXPPlaylistGrid(Self, Message.DC);
+  end
+  else
+  begin
+      DC := BeginPaint(Handle, PS);
+      MemBitmap := CreateCompatibleBitmap(DC, PS.rcPaint.Right - PS.rcPaint.Left, PS.rcPaint.Bottom - PS.rcPaint.Top);
+      MemDC := CreateCompatibleDC(DC);
+      OldBitmap := SelectObject(MemDC, MemBitmap);
+      try
+        SetWindowOrgEx(MemDC, PS.rcPaint.Left, PS.rcPaint.Top, nil);
+        Perform(WM_ERASEBKGND, MemDC, MemDC);
+        Message.DC := MemDC;
+        GlobMemDC := MemDC;
+        WMPaint(Message);
+        Message.DC := 0;
+        BitBlt(DC, PS.rcPaint.Left, PS.rcPaint.Top,
+            PS.rcPaint.Right - PS.rcPaint.Left,
+            PS.rcPaint.Bottom - PS.rcPaint.Top,
+            MemDC,
+            PS.rcPaint.Left, PS.rcPaint.Top, SRCCOPY);
+      finally
+        GlobMemDC := 0;
+        SelectObject(MemDC, OldBitmap);
+        EndPaint(Handle, PS);
+        DeleteDC(MemDC);
+        DeleteObject(MemBitmap);
+      end;
+  end;
   if (ViewStyle in [vsIcon, vsSmallIcon]) and FShowWorkAreas then
     DrawWorkAreas;
 end;
@@ -5859,6 +6382,11 @@ begin
       W := TToolBar(AComponent).ButtonWidth;
     SetBounds(Left, Top, W, TToolBar(AComponent).ButtonHeight);
   end;
+end;
+
+procedure TToolButton.CMMouseLeave(var Message: TMessage);
+begin
+ Mousecapture := false;
 end;
 
 { TToolBar }
@@ -7360,6 +7888,64 @@ begin
   FCaptureChangeCancels := True;
 end;
 
+function LegacyTransportCustomDraw(ToolBar: TToolBar; Draw: PNMCustomDraw;
+  var DrawResult: Longint): Boolean;
+var
+  Button: TToolButton;
+  Images: TCustomImageList;
+  Index, State, X, Y: Integer;
+  Checked, Pressed, Hot: Boolean;
+  R: TRect;
+begin
+  Result := False;
+  if not DarkModeActive or
+    (ToolBar.Name <> 'tbTransport') or ToolBar.ShowCaptions or
+    (Draw = nil) then Exit;
+  if Draw^.hdr.hwndFrom <> ToolBar.Handle then Exit;
+  if Draw^.dwDrawStage = CDDS_PREPAINT then
+  begin
+    DrawResult := CDRF_NOTIFYITEMDRAW;
+    Result := True;
+    Exit;
+  end;
+  if Draw^.dwDrawStage <> CDDS_ITEMPREPAINT then Exit;
+  Index := Integer(Draw^.dwItemSpec);
+  if (Index < 0) or (Index >= ToolBar.ButtonCount) then Exit;
+  if not (TObject(ToolBar.Buttons[Index]) is TToolButton) then Exit;
+  Button := ToolBar.Buttons[Index];
+  if not (Button.Style in [tbsButton, tbsCheck]) then Exit;
+  State := ToolBar.Perform(WM_USER + 18, Index, 0); { TB_GETSTATE }
+  if State = -1 then Exit;
+  Checked := ((Draw^.uItemState and CDIS_CHECKED) <> 0) or
+    ((State and TBSTATE_CHECKED) <> 0);
+  Pressed := ((Draw^.uItemState and CDIS_SELECTED) <> 0) or
+    ((State and TBSTATE_PRESSED) <> 0);
+  Hot := (Draw^.uItemState and CDIS_HOT) <> 0;
+  if not (Checked or Pressed or Hot) then Exit;
+  if (State and TBSTATE_ENABLED) = 0 then Exit;
+  Images := ToolBar.Images;
+  if Hot and not Checked and not Pressed and (ToolBar.HotImages <> nil) then
+    Images := ToolBar.HotImages;
+  if (Images = nil) or (Button.ImageIndex < 0) then Exit;
+  if Button.ImageIndex >= Images.Count then Exit;
+  R := Draw^.rc;
+  if (R.Right <= R.Left) or (R.Bottom <= R.Top) then R := Button.BoundsRect;
+  if not PaintDarkPressedButton(Draw^.hdc, R, Checked, Hot and not Checked and
+    not Pressed) then Exit;
+  X := R.Left + (R.Right - R.Left - Images.Width) div 2;
+  Y := R.Top + (R.Bottom - R.Top - Images.Height) div 2;
+  if Checked or Pressed then
+  begin
+    Inc(X);
+    Inc(Y);
+  end;
+  ImageList_Draw(Images.Handle, Button.ImageIndex, Draw^.hdc, X, Y, ILD_TRANSPARENT);
+  { The legacy backend owns the entire pressed/hot surface and glyph.
+    Do not let the native checked/pressed renderer overwrite them. }
+  DrawResult := CDRF_SKIPDEFAULT;
+  Result := True;
+end;
+
 procedure TToolBar.CNNotify(var Message: TWMNotify);
 var
   Button: TToolButton;
@@ -7381,7 +7967,8 @@ begin
               Button.CheckMenuDropDown;
           end;
       NM_CUSTOMDRAW:
-        with PNMTBCustomDraw(NMHdr)^ do
+        if LegacyTransportCustomDraw(Self, PNMCustomDraw(NMHdr), Result) then Exit
+        else with PNMTBCustomDraw(NMHdr)^ do
         try
           FCanvas.Lock;
           Result := CDRF_DODEFAULT;
@@ -7492,6 +8079,7 @@ begin
           end;
         finally
           FCanvas.Unlock;
+          AdjustDarkToolbarDraw(Handle, PNMTBCustomDraw(Message.NMHdr), Message.Result);
         end;
     end;
 end;

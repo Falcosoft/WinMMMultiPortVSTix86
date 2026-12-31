@@ -14,7 +14,7 @@ unit Graphics;
 
 interface
 
-uses Windows, SysUtils, Classes;
+uses Windows, SysUtils, Classes, FSMPDarkMode;
 
 { Graphics Objects }
 
@@ -55,6 +55,7 @@ const
   cl3DLight = TColor(COLOR_3DLIGHT or $80000000);
   clInfoText = TColor(COLOR_INFOTEXT or $80000000);
   clInfoBk = TColor(COLOR_INFOBK or $80000000);
+  clHotLight = TColor($8000001A);  { COLOR_HOTLIGHT, available on Windows 98+ }
 
   clBlack = TColor($000000);
   clMaroon = TColor($000080);
@@ -1212,7 +1213,7 @@ end;
 { Color mapping routines }
 
 const
-  Colors: array[0..41] of TIdentMapEntry = (
+  Colors: array[0..42] of TIdentMapEntry = (
     (Value: clBlack; Name: 'clBlack'),
     (Value: clMaroon; Name: 'clMaroon'),
     (Value: clGreen; Name: 'clGreen'),
@@ -1254,12 +1255,13 @@ const
     (Value: cl3DLight; Name: 'cl3DLight'),
     (Value: clInfoText; Name: 'clInfoText'),
     (Value: clInfoBk; Name: 'clInfoBk'),
+    (Value: clHotLight; Name: 'clHotLight'),
     (Value: clNone; Name: 'clNone'));
 
 function ColorToRGB(Color: TColor): Longint;
 begin
   if Color < 0 then
-    Result := GetSysColor(Color and $000000FF) else
+    Result := DarkModeSysColor(Color and $000000FF) else
     Result := Color;
 end;
 
@@ -2825,6 +2827,9 @@ begin
   end
   else
   begin
+    if ColorCount > 256 then
+      InvalidGraphic({$IFNDEF CLR}@{$ENDIF}SInvalidBitmap); //falco official buffer overflow workaround from
+      // http://support.embarcadero.com/article/44015
     Pal.palNumEntries := ColorCount;
     Move(ColorTable^, Pal.palPalEntry, ColorCount * 4);
   end;
@@ -4177,6 +4182,8 @@ begin
   NewImage;
   Stream.ReadBuffer(EnhHeader, Sizeof(EnhHeader));
   if EnhHeader.dSignature <> ENHMETA_SIGNATURE then InvalidMetafile;
+  if EnhHeader.nBytes < Sizeof(EnhHeader) then  InvalidMetafile;   //falco official buffer overflow workaround from
+      // http://support.embarcadero.com/article/44015
   GetMem(Buf, EnhHeader.nBytes);
   with FImage do
   try
@@ -5292,9 +5299,10 @@ begin
       RealizePalette(ACanvas.FHandle);
       RestorePalette := True;
     end;
-    BPP := GetDeviceCaps(ACanvas.FHandle, BITSPIXEL) *
-      GetDeviceCaps(ACanvas.FHandle, PLANES);
-    DoHalftone := (BPP <= 8) and (BPP < (FDIB.dsbm.bmBitsPixel * FDIB.dsbm.bmPlanes));
+      BPP := GetDeviceCaps(ACanvas.FHandle, BITSPIXEL) *
+        GetDeviceCaps(ACanvas.FHandle, PLANES);
+      DoHalftone := (BPP <= 8) and (BPP < (FDIB.dsbm.bmBitsPixel * FDIB.dsbm.bmPlanes));
+    // DoHalftone := true; //falco Better quality !!!
     if DoHalftone then
     begin
       GetBrushOrgEx(ACanvas.FHandle, pt);
@@ -5752,6 +5760,7 @@ begin
         // Read the color palette
         if biClrUsed = 0 then
           biClrUsed := GetDInColors(biBitCount);
+        if (biClrUsed * DIBPalSizes[OS2Format]) > (256 * SizeOf(TRGBQuad)) then  InvalidGraphic({$IFNDEF CLR}@{$ENDIF}SInvalidBitmap); //falco: official buffer overflow fix
         Stream.ReadBuffer(ColorTable^, biClrUsed * DIBPalSizes[OS2Format]);
         Dec(ImageSize, biClrUsed * DIBPalSizes[OS2Format]);
 
@@ -6585,7 +6594,7 @@ begin
   case Charset of
     SHIFTJIS_CHARSET:
       begin
-        DefFontData.Name := '‚l‚r ‚oƒSƒVƒbƒN';
+        DefFontData.Name := 'Â‚lÂ‚r Â‚oÂƒSÂƒVÂƒbÂƒN';
         DefFontData.Height := -MulDiv(9, ScreenLogPixels, 72);
         DefFontData.CharSet := CharSet;
       end;

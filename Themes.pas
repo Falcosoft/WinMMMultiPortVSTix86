@@ -386,6 +386,7 @@ type
     procedure DoOnThemeChange; virtual;
     procedure UnloadThemeData;
   public
+    function GetThemeForWindow(Window: HWND; Element: TThemedElement): HTHEME;
     constructor Create; virtual;
     destructor Destroy; override;
     procedure ApplyThemeChange;
@@ -448,14 +449,14 @@ var
 implementation
 
 uses
-  SysUtils, ComCtrls;
+  SysUtils, ComCtrls, FSMPDarkMode;
 
 const
 
   ComCtlVersionIE501 = $00050051;
   ComCtlVersionIE6 = $00060000;
 
-  Copyright: string = 'Theme manager © 2001, 2002 Mike Lischke';
+  Copyright: string = 'Theme manager Â© 2001, 2002 Mike Lischke';
 
   ThemeDataNames: array[TThemedElement] of PWideChar = (
     'button',      // teButton
@@ -511,10 +512,30 @@ begin
   inherited;
 end;
 
+{ VCL-painted controls have no individual HWND to theme. Try the matching
+  dark subtheme for their shared cache, retaining the original class as fallback. }
+function OpenAppTheme(Window: HWND; Element: TThemedElement): HTHEME;
+var
+  Name: WideString;
+  Prefix: PWideChar;
+begin
+  Result := 0;
+  if DarkModeNativeActive and (Element = teMenu) then
+    Result := OpenThemeData(Window, 'DarkMode::Menu');
+  if Result <> 0 then Exit;
+  Prefix := DarkModeThemeClass;
+  if Prefix <> nil then
+  begin
+    Name := WideString(Prefix) + '::' + WideString(ThemeDataNames[Element]);
+    Result := OpenThemeData(Window, PWideChar(Name));
+  end;
+  if Result = 0 then Result := OpenThemeData(Window, ThemeDataNames[Element]);
+end;
+
 function TThemeServices.GetTheme(Element: TThemedElement): HTHEME;
 begin
   if FUseThemes and (FThemeData[Element] = 0) then
-    FThemeData[Element] := OpenThemeData(0, ThemeDataNames[Element]);
+    FThemeData[Element] := OpenAppTheme(0, Element);
   Result := FThemeData[Element];
 end;
 
@@ -550,7 +571,9 @@ end;
 function TThemeServices.ColorToRGB(Color: TColor;
   Details: PThemedElementDetails = nil): COLORREF;
 begin
-  if (Color and $80000000 = 0) or (Details = nil) then
+  if DarkModeActive and (Color < 0) then
+    Result := DarkModeSysColor(Color and $FF)
+  else if (Color and $80000000 = 0) or (Details = nil) then
     Result := Color
   else
     Result := GetThemeSysColor(Theme[Details.Element], Color and not $80000000);
@@ -573,6 +596,10 @@ end;
 procedure TThemeServices.DrawElement(DC: HDC; Details: TThemedElementDetails;
   const R: TRect; ClipRect: PRect = nil);
 begin
+  { TBitBtn already draws its glyph, caption and focus rectangle. Supply only
+    the missing dark pushbutton surface, without touching native theming. }
+  if (Details.Element = teButton) and (Details.Part = BP_PUSHBUTTON) then
+    if PaintLegacyPushButton(DC, R, Details.State, ClipRect) then Exit;
   with Details do
     DrawThemeBackground(Theme[Element], DC, Part, State, R, ClipRect);
 end;
@@ -602,7 +629,31 @@ end;
 
 procedure TThemeServices.DrawText(DC: HDC; Details: TThemedElementDetails; const S: WideString; R: TRect; Flags,
   Flags2: Cardinal);
+var
+  SavedDC: Integer;
 begin
+  { Group-box captions are VCL-painted. A normal theme handle can still select
+    black text even though the application's palette is dark. Draw this caption
+    with its VCL font and an explicit color; leave the themed frame unchanged. }
+  if DarkModeActive and (Details.Element = teButton) and
+    (Details.Part = BP_GROUPBOX) then
+  begin
+    SavedDC := SaveDC(DC);
+    if SavedDC <> 0 then
+    begin
+      try
+        SetBkMode(DC, TRANSPARENT);
+        if Details.State = GBS_DISABLED then
+          SetTextColor(DC, DarkModeSysColor(COLOR_GRAYTEXT))
+        else
+          SetTextColor(DC, DarkModeSysColor(COLOR_BTNTEXT));
+        DrawTextW(DC, PWideChar(S), Length(S), R, Flags);
+      finally
+        RestoreDC(DC, SavedDC);
+      end;
+      Exit;
+    end;
+  end;
   with Details do
     DrawThemeText(Theme[Element], DC, Part, State, PWideChar(S), Length(S), Flags, Flags2, R);
 end;
@@ -1817,6 +1868,13 @@ begin
   if FUseThemes then
     UnloadThemeData;
   FUseThemes := UseThemes;
+end;
+
+function TThemeServices.GetThemeForWindow(Window: HWND; Element: TThemedElement): HTHEME;
+begin
+if FUseThemes and (FThemeData[Element] = 0) then
+    FThemeData[Element] := OpenAppTheme(Window, Element);
+  Result := FThemeData[Element];
 end;
 
 initialization
