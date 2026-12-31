@@ -24,6 +24,7 @@ function DarkModeNativeActive: Boolean;
 procedure InitializeDarkMode;
 function RefreshDarkMode: Boolean;
 function DarkModeActive: Boolean;
+function DarkModeWineDetected: Boolean;
 function DarkModeSysColor(Index: Integer): COLORREF;
 function DarkModeListBackground(Control: TObject; DefaultColor: COLORREF): COLORREF;
 function DarkModeThemeClass: PWideChar;
@@ -53,6 +54,7 @@ function PaintDarkPressedButton(DC: HDC; const Bounds: TRect;
   Checked: Boolean = False; Hot: Boolean = False): Boolean;
 procedure AdjustDarkToolbarDraw(Wnd: HWND; Draw: PNMTBCustomDraw; var DrawResult: Longint);
 procedure ApplyDarkMode(Control: TObject; Wnd: HWND);
+procedure RefreshDarkScrollBar(Wnd: HWND);
 procedure ApplyComboDropDownTheme(Wnd: HWND);
 procedure ApplyDarkCommonDialog(Wnd: HWND; FontOrColor: Boolean = False;
   FileDialog: Boolean = False);
@@ -154,10 +156,12 @@ var
   NativeCommonDialogHook: TCommonDialogHook;
   NativeDarkTaskDialog: TDarkTaskDialog;
   Initialized, Active, WasActive, LegacyBackend: Boolean;
+  FollowsSharedState, OwnLibrary: Boolean;
+  WineDetectionDone, WineDetected: Boolean;
   FileDialogViewUpdating: Boolean;
   Preference: Integer;
   Init: TProcedure;
-  Supported: TCheck;
+  Supported, IsEnabled: TCheck;
   ConfigureNative: TNativeConfigure;
   Configure: TConfig;
   Defaults: TDefaults;
@@ -887,22 +891,50 @@ begin
     OverrideSysColor(COLOR_BTNFACE, RGB(60, 64, 72));
 end;
 
+function DarkModeWineDetected: Boolean;
+var
+  Module: HMODULE;
+begin
+  if not WineDetectionDone then
+  begin
+    Module := GetModuleHandle('ntdll.dll');
+    WineDetected := False;
+    if Module <> 0 then
+      WineDetected := GetProcAddress(Module, 'wine_get_version') <> nil;
+    WineDetectionDone := True;
+  end;
+  Result := WineDetected;
+end;
+
+function LoadDarkModeBeside(Module: HMODULE): HMODULE;
+var
+  Path: array[0..MAX_PATH] of Char;
+  I: Integer;
+  LibraryName: PChar;
+begin
+  Result := 0;
+  LibraryName := 'darkmode2.dll';
+  I := GetModuleFileName(Module, Path, SizeOf(Path));
+  if (I = 0) or (I >= MAX_PATH) then Exit;
+  while (I > 0) and (Path[I - 1] <> '\') do Dec(I);
+  if (I = 0) or (I + lstrlen(LibraryName) >= MAX_PATH) then Exit;
+  lstrcpy(@Path[I], LibraryName);
+  Result := LoadLibrary(Path);
+end;
+
 procedure InitializeDarkMode;
 var
   Version: TNtVersion;
   RtlGetVersion: TRtlGetVersion;
   VersionInfo: TNativeVersionInfo;
   Major, Minor, Build: DWORD;
-  Path: array[0..MAX_PATH] of Char;
-  I: Integer;
-  LibraryName: PChar;
 begin
   if Initialized then Exit;
   Initialized := True;
   { Honor the version reported to FSMP, including executable compatibility mode. }
   if Win32Platform <> VER_PLATFORM_WIN32_NT then Exit;
   if Win32MajorVersion < 5 then Exit;
-  if GetProcAddress(GetModuleHandle('ntdll.dll'), 'wine_get_version') <> nil then
+  if DarkModeWineDetected then
   begin
     { Experimental Wine support: use only the shared legacy backend. }
     LegacyBackend := True;
@@ -935,16 +967,19 @@ begin
     LegacyBackend := not ((Win32MajorVersion >= 10) and (Major >= 10) and
       (Build >= 17763));
   end;
-  LibraryName := 'darkmode2.dll';
-  I := GetModuleFileName(0, Path, SizeOf(Path));
-  if (I = 0) or (I >= MAX_PATH) then Exit;
-  while (I > 0) and (Path[I - 1] <> '\') do Dec(I);
-  if I + lstrlen(LibraryName) >= MAX_PATH then Exit;
-  lstrcpy(@Path[I], LibraryName);
-  DarkLibrary := LoadLibrary(Path);
+  { FSMP and other clients retain their initialized helper for the process
+    lifetime. Reuse it instead of loading a different copy. }
+  DarkLibrary := GetModuleHandle('darkmode2.dll');
+  if DarkLibrary = 0 then
+  begin
+    DarkLibrary := LoadDarkModeBeside(0);
+    if DarkLibrary = 0 then DarkLibrary := LoadDarkModeBeside(HInstance);
+    OwnLibrary := DarkLibrary <> 0;
+  end;
   if DarkLibrary = 0 then Exit;
   Init := GetProcAddress(DarkLibrary, 'initDarkMode');
   Supported := GetProcAddress(DarkLibrary, 'isExperimentalSupported');
+  IsEnabled := GetProcAddress(DarkLibrary, 'isEnabled');
   ConfigureNative := GetProcAddress(DarkLibrary, 'configureNativeBackend');
   Configure := GetProcAddress(DarkLibrary, 'setDarkModeConfigEx');
   Defaults := GetProcAddress(DarkLibrary, 'setDefaultColors');
@@ -1012,7 +1047,8 @@ begin
     NativeCommonDialogHook := GetProcAddress(DarkLibrary, 'HookDlgProc@16');
   TaskDialogWindow := GetProcAddress(DarkLibrary, 'setDarkTaskDlg');
   NativeDarkTaskDialog := GetProcAddress(DarkLibrary, 'darkTaskDialogIndirect');
-  if not (Assigned(Init) and Assigned(Supported) and Assigned(ConfigureNative) and Assigned(Configure) and
+  if not (Assigned(Init) and Assigned(Supported) and Assigned(IsEnabled) and
+    Assigned(ConfigureNative) and Assigned(Configure) and
     Assigned(Defaults) and Assigned(ExplorerTheme) and Assigned(ExperimentalTheme) and
     Assigned(TitleBar) and Assigned(ThemeName) and Assigned(DlgColor) and
     Assigned(CtrlColor) and Assigned(TextColor) and Assigned(DisabledColor) and
@@ -1022,16 +1058,20 @@ begin
     Assigned(RemoveUpDownSubclass) and Assigned(MenuBarSubclass) and
     Assigned(RemoveMenuBarSubclass)) then
   begin
-    FreeLibrary(DarkLibrary);
+    if OwnLibrary then FreeLibrary(DarkLibrary);
     DarkLibrary := 0;
     Exit;
   end;
-  Init;
-  if not Supported() then
+  if Supported() then
   begin
-    Configure(3);
+    FollowsSharedState := True;
+    LegacyBackend := ThemeName() = nil;
+    Active := IsEnabled();
+    WasActive := Active;
     Exit;
   end;
+  Init;
+  if not Supported() then Exit;
   { Configuration returns false if the native facilities are unavailable.
     Fall back to the same GDI helper; do not load a second module. }
   LegacyBackend := not ConfigureNative(not LegacyBackend);
@@ -1044,11 +1084,21 @@ end;
 
 function RefreshDarkMode: Boolean;
 var
-  NewActive: Boolean;
+  NewActive, NewLegacyBackend: Boolean;
 begin
   Result := False;
   if DarkLibrary = 0 then Exit;
   if not Supported() then Exit;
+  if FollowsSharedState then
+  begin
+    NewActive := IsEnabled();
+    NewLegacyBackend := ThemeName() = nil;
+    Result := (NewActive <> Active) or (NewLegacyBackend <> LegacyBackend);
+    Active := NewActive;
+    LegacyBackend := NewLegacyBackend;
+    WasActive := WasActive or Active;
+    Exit;
+  end;
   NewActive := ReadDarkPreference;
   if NewActive = Active then Exit;
   Active := NewActive;
@@ -1569,6 +1619,22 @@ begin
     else RemoveLegacyScrollBar(Wnd);
   end;
   InvalidateRect(Wnd, nil, True);
+end;
+
+procedure RefreshDarkScrollBar(Wnd: HWND);
+begin
+  if not Active or (Wnd = 0) or not IsWindowVisible(Wnd) then Exit;
+  if not (Assigned(LegacyScrollBar) and Assigned(RemoveLegacyScrollBar)) then Exit;
+  { Let the native scrollbar perform its initial paint before the dark
+    renderer takes over. Merely invalidating it during removal is not enough:
+    reattaching immediately intercepts that pending native WM_PAINT. }
+  RemoveLegacyScrollBar(Wnd);
+  RedrawWindow(Wnd, nil, 0,
+    RDW_INVALIDATE or RDW_ERASE or RDW_FRAME or RDW_NOCHILDREN or RDW_UPDATENOW);
+  if not Active or not IsWindow(Wnd) then Exit;
+  LegacyScrollBar(Wnd, True);
+  RedrawWindow(Wnd, nil, 0,
+    RDW_INVALIDATE or RDW_FRAME or RDW_NOCHILDREN or RDW_UPDATENOW);
 end;
 
 { Paint at the header's custom-draw boundary instead of replacing its window

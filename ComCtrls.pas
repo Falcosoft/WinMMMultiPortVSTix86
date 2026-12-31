@@ -1327,13 +1327,12 @@ procedure CheckToolMenuDropdown(ToolButton: TToolButton);
 
 implementation
 
-uses Printers, Consts, ComStrs, ActnList, StdActns, unitMidiGlobals, FSMPDarkMode; // because of wine detection;
+uses Printers, Consts, ComStrs, ActnList, StdActns, FSMPDarkMode;
 
 const
   SectionSizeArea = 8;
   ShellDllName = 'shell32.dll';
   ComCtlDllName = 'comctl32.dll';
-  WineDetect: Boolean = false;
 
 var
   ShellModule: THandle;
@@ -3454,7 +3453,7 @@ var
 
 begin
   inherited CreateWnd;
-  if (Win32MajorVersion >= 6) and (not Winedetect) then SetWindowTheme(Handle, 'explorer', nil);
+  if (Win32MajorVersion >= 6) and (not DarkModeWineDetected) then SetWindowTheme(Handle, 'explorer', nil);
   ResetExStyles;
   SetTextBKColor(Color);
   SetTextColor(Font.Color);
@@ -4812,7 +4811,7 @@ begin
   Result := False;
   { Native ListView issue, independent of OS version and dark mode.
     Resolve the optional API at runtime to preserve older Windows support. }
-  if Winedetect or (List.Name <> 'lvPlaylist') or (List.ViewStyle <> vsReport) or
+  if DarkModeWineDetected or (List.Name <> 'lvPlaylist') or (List.ViewStyle <> vsReport) or
     (csDesigning in List.ComponentState) or not List.HandleAllocated or
     PlaylistHitChecking then Exit;
   if GetCapture <> 0 then Exit; { never interfere with a current drag }

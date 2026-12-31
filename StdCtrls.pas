@@ -1326,7 +1326,7 @@ begin
     Flags := Flags or DT_NOPREFIX;
   Flags := DrawTextBiDiModeFlags(Flags);
   Canvas.Font := Font;
-  if not Enabled then
+  if not Enabled and not DarkModeActive then
   begin
     OffsetRect(Rect, 1, 1);
     Canvas.Font.Color := clBtnHighlight;
@@ -1336,7 +1336,10 @@ begin
     DrawText(Canvas.Handle, PChar(Text), Length(Text), Rect, Flags);
   end
   else
+  begin
+    if not Enabled then Canvas.Font.Color := clGrayText;
     DrawText(Canvas.Handle, PChar(Text), Length(Text), Rect, Flags);
+  end;
 end;
 
 procedure TCustomLabel.Paint;

@@ -158,6 +158,7 @@ type
     useCount: Longint;
     EdForm: TEditorForm;
     systemWindow: HWnd;
+    DarkModeOpenPending: Boolean;
   public
     Editor: TForm;
     function setKnobMode(val: integer): longint; override;
@@ -172,6 +173,7 @@ type
 
 implementation
 
+uses VSTiDarkMode;
 
 function TVstTemplate.canDo(text: pansichar): longint;
 begin
@@ -824,9 +826,11 @@ begin
   Inc(useCount);
   if (useCount = 1) or (not assigned(Editor)) then
   begin
+    InitializePluginDarkMode;
     Editor := EdForm.CreateParented(systemWindow);
     Editor.SetBounds(0, 0, Editor.Width, Editor.Height);
     Editor.Visible := True;
+    DarkModeOpenPending := True;
     PostMessage(Editor.Handle, WM_EDITOROPEN, integer(fEffect), 0);
   end;
   Result := 1;
@@ -858,9 +862,12 @@ procedure TVstTemplateEditor.Idle;
 begin
   if not Assigned(Editor) then
     exit;
+  RefreshPluginDarkMode;
   if Assigned(Effect) then
     if Assigned(TVstTemplate(Effect).OnEditorIdle) then
       TVstTemplate(Effect).OnEditorIdle(self.Editor);
+  if DarkModeOpenPending and Assigned(Editor) then
+    DarkModeOpenPending := not FinishPluginEditorOpen(Editor);
 end;
 
 procedure TVstTemplateEditor.Update;
