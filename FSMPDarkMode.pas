@@ -22,7 +22,11 @@ function DarkModeLegacyAvailable: Boolean;
 function DarkModeAutoAvailable: Boolean;
 function DarkModeNativeActive: Boolean;
 procedure InitializeDarkMode;
-function RefreshDarkMode: Boolean;
+type
+  TDarkModeRefreshProc = procedure;
+
+procedure QueueHostDarkMode(Mode, Backend: Byte);
+function RefreshDarkMode(BeforeBackendSwitch: TDarkModeRefreshProc = nil): Boolean;
 function DarkModeActive: Boolean;
 function DarkModeWineDetected: Boolean;
 function DarkModeSysColor(Index: Integer): COLORREF;
@@ -157,6 +161,8 @@ var
   NativeDarkTaskDialog: TDarkTaskDialog;
   Initialized, Active, WasActive, LegacyBackend: Boolean;
   FollowsSharedState, OwnLibrary: Boolean;
+  NativeBackendAllowed, LastNativeRequest: Boolean;
+  PendingHostDarkMode, HostDarkModeState: Longint;
   WineDetectionDone, WineDetected: Boolean;
   FileDialogViewUpdating: Boolean;
   Preference: Integer;
@@ -839,6 +845,26 @@ begin
   Result := Active and not LegacyBackend;
 end;
 
+procedure QueueHostDarkMode(Mode, Backend: Byte);
+begin
+  if (Mode <= 1) and (Backend <= 1) then
+    InterlockedExchange(PendingHostDarkMode, 1 + Mode + 2 * Backend);
+end;
+
+procedure ReadHostDarkModeRequest;
+var
+  Pending: Longint;
+begin
+  Pending := InterlockedExchange(PendingHostDarkMode, 0);
+  if Pending <> 0 then HostDarkModeState := Pending;
+end;
+
+function RequestNativeBackend: Boolean;
+begin
+  Result := NativeBackendAllowed and
+    ((HostDarkModeState = 0) or (((HostDarkModeState - 1) and 2) <> 0));
+end;
+
 function ReadDarkPreference: Boolean;
 var
   Key: HKEY;
@@ -852,6 +878,11 @@ begin
   if not SystemParametersInfo($0042, SizeOf(HC), @HC, 0) then Exit;
   if (HC.dwFlags and 1) <> 0 then Exit;
   { Accessibility overrides both automatic and manually enabled dark mode. }
+  if HostDarkModeState <> 0 then
+  begin
+    Result := ((HostDarkModeState - 1) and 1) <> 0;
+    Exit;
+  end;
   if Preference = dmpDisabled then Exit;
   if Preference = dmpEnabled then
   begin
@@ -1074,7 +1105,10 @@ begin
   if not Supported() then Exit;
   { Configuration returns false if the native facilities are unavailable.
     Fall back to the same GDI helper; do not load a second module. }
-  LegacyBackend := not ConfigureNative(not LegacyBackend);
+  NativeBackendAllowed := not LegacyBackend;
+  ReadHostDarkModeRequest;
+  LastNativeRequest := RequestNativeBackend;
+  LegacyBackend := not ConfigureNative(LastNativeRequest);
   Active := ReadDarkPreference;
   WasActive := Active;
   if Active then Configure(1) else Configure(3);
@@ -1082,9 +1116,9 @@ begin
   { Keep the module loaded for process lifetime: control subclasses can outlive forms. }
 end;
 
-function RefreshDarkMode: Boolean;
+function RefreshDarkMode(BeforeBackendSwitch: TDarkModeRefreshProc): Boolean;
 var
-  NewActive, NewLegacyBackend: Boolean;
+  NewActive, NewLegacyBackend, NewNativeRequest: Boolean;
 begin
   Result := False;
   if DarkLibrary = 0 then Exit;
@@ -1099,8 +1133,23 @@ begin
     WasActive := WasActive or Active;
     Exit;
   end;
+  ReadHostDarkModeRequest;
+  NewNativeRequest := RequestNativeBackend;
+  if NewNativeRequest <> LastNativeRequest then
+  begin
+    if Active then
+    begin
+      Active := False;
+      Configure(3);
+      UpdateDarkColors;
+      if Assigned(BeforeBackendSwitch) then BeforeBackendSwitch;
+    end;
+    LastNativeRequest := NewNativeRequest;
+    LegacyBackend := not ConfigureNative(LastNativeRequest);
+    Result := True;
+  end;
   NewActive := ReadDarkPreference;
-  if NewActive = Active then Exit;
+  if (NewActive = Active) and not Result then Exit;
   Active := NewActive;
   WasActive := WasActive or Active;
   if Active then Configure(1) else Configure(3);

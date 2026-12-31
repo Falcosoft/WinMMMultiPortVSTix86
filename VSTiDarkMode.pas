@@ -2,8 +2,10 @@ unit VSTiDarkMode;
 
 interface
 
-uses Forms;
+uses Forms, DAEffect, DAEffectX;
 
+function ConsumePluginDarkModeEvent(Event: PVstEvent): Boolean;
+procedure CapturePluginDarkModeEvents(Events: PVstEvents);
 procedure InitializePluginDarkMode;
 procedure RefreshPluginDarkMode;
 function FinishPluginEditorOpen(Editor: TForm): Boolean;
@@ -15,6 +17,32 @@ uses Windows, Messages, Controls, Graphics, Themes, StdCtrls, ComCtrls, CommCtrl
 
 var
   Prepared, Refreshing: Boolean;
+
+function ConsumePluginDarkModeEvent(Event: PVstEvent): Boolean;
+var
+  Syx: PVstMidiSysExEvent;
+  Data: PAnsiChar;
+begin
+  Result := False;
+  if Event = nil then Exit;
+  if Event^.vtype <> kVstSysExType then Exit;
+  Syx := PVstMidiSysExEvent(Event);
+  if (Syx^.dumpBytes <> 6) or (Syx^.sysexDump = nil) then Exit;
+  Data := PAnsiChar(Syx^.sysexDump);
+  if (Byte(Data[0]) <> $F0) or (Byte(Data[1]) <> $66) or
+    (Byte(Data[2]) <> $7D) or (Byte(Data[5]) <> $F7) then Exit;
+  Result := True;
+  QueueHostDarkMode(Byte(Data[3]), Byte(Data[4]));
+end;
+
+procedure CapturePluginDarkModeEvents(Events: PVstEvents);
+var
+  I: Integer;
+begin
+  if Events = nil then Exit;
+  for I := 0 to Events^.numEvents - 1 do
+    ConsumePluginDarkModeEvent(Events^.events[I]);
+end;
 
 procedure RefreshControl(Control: TControl);
 var
@@ -70,7 +98,7 @@ begin
   if not Prepared or Refreshing then Exit;
   Refreshing := True;
   try
-    if RefreshDarkMode then RefreshPluginForms;
+    if RefreshDarkMode(RefreshPluginForms) then RefreshPluginForms;
   finally
     Refreshing := False;
   end;

@@ -112,7 +112,7 @@ var
 implementation
 
 uses
-  uEditor, knob, StdCtrls;
+  uEditor, knob, StdCtrls, VSTiDarkMode;
 
 type
   THackCheckBox = class(TCheckBox);
@@ -206,7 +206,7 @@ begin
   EffectName := 'WinMM MultiPort Vsti';
   ProductName := 'WinMM MultiPort Vsti';
   VendorName := 'Falcosoft';
-  VendorVersion := 1000;
+  VendorVersion := 1001;
   initialDelay := 0;
   tailSize := 0;
   processmode := 32;
@@ -292,7 +292,10 @@ var
 begin
   Result := 0;
   if not Assigned(evs) or (evs^.numEvents = 0) or (UsedInstances < 1) or ((PortA.Handle = 0) and (PortB.Handle = 0) and (PortC.Handle = 0) and (PortD.Handle = 0)) then
-    exit;
+  begin
+    CapturePluginDarkModeEvents(evs);
+    Exit;
+  end;
 
   param0 := round(getParameterEx(0));
 
@@ -470,6 +473,7 @@ begin
     end
     else if (evs^.events[i].vtype = kVstSysExType) then
     begin
+      if ConsumePluginDarkModeEvent(evs^.events[i]) then Continue;
       evSyx := PVstMidiSysexEvent(evs^.events[i])^;
 
       isSyxVol := False;
