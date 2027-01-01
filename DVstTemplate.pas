@@ -821,13 +821,29 @@ begin
 end;
 
 function TVstTemplateEditor.Open(ptr: Pointer): Longint;
+var
+  Vendor, Product: array[0..127] of AnsiChar;
 begin
   systemWindow := HWnd(ptr);
   Inc(useCount);
   if (useCount = 1) or (not assigned(Editor)) then
   begin
+    if Assigned(Effect) then
+    begin
+      FillChar(Vendor, SizeOf(Vendor), 0);
+      FillChar(Product, SizeOf(Product), 0);
+      if TVstTemplate(Effect).getHostVendorString(@Vendor[0]) and
+        TVstTemplate(Effect).getHostProductString(@Product[0]) then
+      begin
+        Vendor[High(Vendor)] := #0;
+        Product[High(Product)] := #0;
+        DetectPluginHost(AnsiString(PAnsiChar(@Vendor[0])),
+          AnsiString(PAnsiChar(@Product[0])));
+      end;
+    end;
     InitializePluginDarkMode;
     Editor := EdForm.CreateParented(systemWindow);
+    InstallPluginDarkModeMenu(Editor);
     Editor.SetBounds(0, 0, Editor.Width, Editor.Height);
     Editor.Visible := True;
     DarkModeOpenPending := True;

@@ -2,21 +2,150 @@ unit VSTiDarkMode;
 
 interface
 
-uses Forms, DAEffect, DAEffectX;
+uses Forms, Classes, DAEffect, DAEffectX;
 
 function ConsumePluginDarkModeEvent(Event: PVstEvent): Boolean;
 procedure CapturePluginDarkModeEvents(Events: PVstEvents);
 procedure InitializePluginDarkMode;
+procedure DetectPluginHost(const Vendor, Product: AnsiString);
+procedure InstallPluginDarkModeMenu(Editor: TForm);
+function PluginDarkModePreference: Integer;
+procedure SetPluginDarkModePreference(Value: Integer);
+procedure WritePluginDarkModeChunk(Stream: TStream);
+procedure ReadPluginDarkModeChunk(Stream: TStream);
 procedure RefreshPluginDarkMode;
 function FinishPluginEditorOpen(Editor: TForm): Boolean;
 
 implementation
 
 uses Windows, Messages, Controls, Graphics, Themes, StdCtrls, ComCtrls, CommCtrl,
-  FSMPDarkMode, FSMPDarkMenus, Classes;
+  FSMPDarkMode, FSMPDarkMenus, Menus, SysUtils;
+
+const
+  DarkModeChunkTag = $444F4D44;
+
+type
+  TPluginDarkModeMenu = class(TPopupMenu)
+  private
+    procedure UpdateItems(Sender: TObject);
+    procedure SelectMode(Sender: TObject);
+  public
+    constructor Create(AOwner: TComponent); override;
+  end;
 
 var
   Prepared, Refreshing: Boolean;
+
+procedure DetectPluginHost(const Vendor, Product: AnsiString);
+begin
+  if (AnsiCompareText(string(Vendor), 'Falcosoft') = 0) and
+    (Pos('bassvst - midi player', AnsiLowerCase(string(Product))) = 1) then
+    MarkPluginHostFSMP;
+end;
+
+function PluginDarkModePreference: Integer;
+begin
+  Result := DarkModePreference;
+end;
+
+procedure SetPluginDarkModePreference(Value: Integer);
+begin
+  SetDarkModePreference(Value);
+end;
+
+procedure WritePluginDarkModeChunk(Stream: TStream);
+var
+  Tag: DWORD;
+  Mode: Longint;
+begin
+  Tag := DarkModeChunkTag;
+  Mode := PluginDarkModePreference;
+  Stream.Write(Tag, SizeOf(Tag));
+  Stream.Write(Mode, SizeOf(Mode));
+end;
+
+procedure ReadPluginDarkModeChunk(Stream: TStream);
+var
+  SavedPosition: Longint;
+  Tag: DWORD;
+  Mode: Longint;
+begin
+  SetPluginDarkModePreference(dmpAuto);
+  if Stream.Size < SizeOf(Tag) + SizeOf(Mode) then Exit;
+  SavedPosition := Stream.Position;
+  try
+    Stream.Position := Stream.Size - SizeOf(Tag) - SizeOf(Mode);
+    if Stream.Read(Tag, SizeOf(Tag)) <> SizeOf(Tag) then Exit;
+    if Tag <> DarkModeChunkTag then Exit;
+    if Stream.Read(Mode, SizeOf(Mode)) <> SizeOf(Mode) then Exit;
+    SetPluginDarkModePreference(Mode);
+  finally
+    Stream.Position := SavedPosition;
+  end;
+end;
+
+constructor TPluginDarkModeMenu.Create(AOwner: TComponent);
+const
+  Captions: array[0..2] of string =
+    ('DarkMode - Auto', 'DarkMode - Enabled', 'DarkMode - Disabled');
+var
+  I: Integer;
+  Item: TMenuItem;
+begin
+  inherited Create(AOwner);
+  for I := dmpAuto to dmpDisabled do
+  begin
+    Item := TMenuItem.Create(Self);
+    Item.Caption := Captions[I];
+    Item.Tag := I;
+    Item.RadioItem := True;
+    Item.GroupIndex := 1;
+    Item.OnClick := SelectMode;
+    Items.Add(Item);
+  end;
+  OnPopup := UpdateItems;
+end;
+
+procedure TPluginDarkModeMenu.UpdateItems(Sender: TObject);
+var
+  I: Integer;
+begin
+  for I := 0 to Items.Count - 1 do
+  begin
+    Items[I].Enabled := PluginDarkModeManualAvailable;
+    Items[I].Checked := Items[I].Tag = PluginDarkModePreference;
+  end;
+end;
+
+procedure TPluginDarkModeMenu.SelectMode(Sender: TObject);
+begin
+  if not PluginDarkModeManualAvailable then Exit;
+  RestoreDarkMenuItems(Items);
+  SetPluginDarkModePreference(TMenuItem(Sender).Tag);
+  RefreshPluginDarkMode;
+end;
+
+procedure InstallPluginDarkModeMenu(Editor: TForm);
+begin
+  if not PluginDarkModeManualAvailable then Exit;
+  if (Editor <> nil) and (Editor.PopupMenu = nil) then
+    Editor.PopupMenu := TPluginDarkModeMenu.Create(Editor);
+end;
+
+procedure UpdatePluginDarkModeMenus;
+var
+  I: Integer;
+  Form: TForm;
+begin
+  if PluginDarkModeManualAvailable then Exit;
+  for I := 0 to Screen.FormCount - 1 do
+  begin
+    Form := Screen.Forms[I];
+    if csDestroying in Form.ComponentState then Continue;
+    if Form.PopupMenu is TPluginDarkModeMenu then
+      Form.PopupMenu := nil;
+  end;
+end;
 
 function ConsumePluginDarkModeEvent(Event: PVstEvent): Boolean;
 var
@@ -79,6 +208,7 @@ begin
   Graphics.PaletteChanged;
   ThemeServices.UpdateThemes;
   InitializeDarkMenus;
+  RefreshLightRadioMenus;
   { Screen belongs to this DLL's statically linked VCL, not the host or any
     separately loaded editor DLL. Only refresh this module's own forms. }
   for I := 0 to Screen.FormCount - 1 do
@@ -98,6 +228,7 @@ begin
   if not Prepared or Refreshing then Exit;
   Refreshing := True;
   try
+    UpdatePluginDarkModeMenus;
     if RefreshDarkMode(RefreshPluginForms) then RefreshPluginForms;
   finally
     Refreshing := False;

@@ -25,6 +25,8 @@ procedure InitializeDarkMode;
 type
   TDarkModeRefreshProc = procedure;
 
+procedure MarkPluginHostFSMP;
+function PluginDarkModeManualAvailable: Boolean;
 procedure QueueHostDarkMode(Mode, Backend: Byte);
 function RefreshDarkMode(BeforeBackendSwitch: TDarkModeRefreshProc = nil): Boolean;
 function DarkModeActive: Boolean;
@@ -162,7 +164,7 @@ var
   Initialized, Active, WasActive, LegacyBackend: Boolean;
   FollowsSharedState, OwnLibrary: Boolean;
   NativeBackendAllowed, LastNativeRequest: Boolean;
-  PendingHostDarkMode, HostDarkModeState: Longint;
+  PendingHostDarkMode, HostDarkModeState, PluginHostFSMP: Longint;
   WineDetectionDone, WineDetected: Boolean;
   FileDialogViewUpdating: Boolean;
   Preference: Integer;
@@ -813,7 +815,7 @@ end;
 procedure SetDarkModePreference(Value: Integer);
 begin
   if (Value < dmpAuto) or (Value > dmpDisabled) then Value := dmpAuto;
-  Preference := Value;
+  InterlockedExchange(Preference, Value);
 end;
 
 function DarkModePreference: Integer;
@@ -845,10 +847,23 @@ begin
   Result := Active and not LegacyBackend;
 end;
 
+procedure MarkPluginHostFSMP;
+begin
+  InterlockedExchange(PluginHostFSMP, 1);
+end;
+
+function PluginDarkModeManualAvailable: Boolean;
+begin
+  Result := (PluginHostFSMP = 0) and not FollowsSharedState and DarkModeAvailable;
+end;
+
 procedure QueueHostDarkMode(Mode, Backend: Byte);
 begin
   if (Mode <= 1) and (Backend <= 1) then
+  begin
+    MarkPluginHostFSMP;
     InterlockedExchange(PendingHostDarkMode, 1 + Mode + 2 * Backend);
+  end;
 end;
 
 procedure ReadHostDarkModeRequest;
@@ -883,11 +898,14 @@ begin
     Result := ((HostDarkModeState - 1) and 1) <> 0;
     Exit;
   end;
-  if Preference = dmpDisabled then Exit;
-  if Preference = dmpEnabled then
+  if PluginHostFSMP = 0 then
   begin
-    Result := True;
-    Exit;
+    if Preference = dmpDisabled then Exit;
+    if Preference = dmpEnabled then
+    begin
+      Result := True;
+      Exit;
+    end;
   end;
   { No system dark-mode preference exists on the legacy backend. }
   if LegacyBackend then Exit;
@@ -953,6 +971,27 @@ begin
   Result := LoadLibrary(Path);
 end;
 
+function PrivatePluginRenderer: Boolean;
+var
+  PluginPath, HostPath, LibraryPath: array[0..MAX_PATH] of Char;
+  N: Integer;
+  PluginDir, HostDir, LibraryDir: string;
+begin
+  Result := False;
+  if PluginHostFSMP <> 0 then Exit;
+  N := GetModuleFileName(HInstance, PluginPath, MAX_PATH);
+  if (N = 0) or (N >= MAX_PATH) then Exit;
+  N := GetModuleFileName(0, HostPath, MAX_PATH);
+  if (N = 0) or (N >= MAX_PATH) then Exit;
+  N := GetModuleFileName(DarkLibrary, LibraryPath, MAX_PATH);
+  if (N = 0) or (N >= MAX_PATH) then Exit;
+  PluginDir := ExtractFilePath(string(PChar(@PluginPath[0])));
+  HostDir := ExtractFilePath(string(PChar(@HostPath[0])));
+  LibraryDir := ExtractFilePath(string(PChar(@LibraryPath[0])));
+  Result := (AnsiCompareText(PluginDir, LibraryDir) = 0) and
+    (AnsiCompareText(PluginDir, HostDir) <> 0);
+end;
+
 procedure InitializeDarkMode;
 var
   Version: TNtVersion;
@@ -998,15 +1037,17 @@ begin
     LegacyBackend := not ((Win32MajorVersion >= 10) and (Major >= 10) and
       (Build >= 17763));
   end;
-  { FSMP and other clients retain their initialized helper for the process
-    lifetime. Reuse it instead of loading a different copy. }
-  DarkLibrary := GetModuleHandle('darkmode2.dll');
-  if DarkLibrary = 0 then
+  if PluginHostFSMP <> 0 then
   begin
     DarkLibrary := LoadDarkModeBeside(0);
     if DarkLibrary = 0 then DarkLibrary := LoadDarkModeBeside(HInstance);
-    OwnLibrary := DarkLibrary <> 0;
+  end
+  else
+  begin
+    DarkLibrary := LoadDarkModeBeside(HInstance);
+    if DarkLibrary = 0 then DarkLibrary := LoadDarkModeBeside(0);
   end;
+  OwnLibrary := DarkLibrary <> 0;
   if DarkLibrary = 0 then Exit;
   Init := GetProcAddress(DarkLibrary, 'initDarkMode');
   Supported := GetProcAddress(DarkLibrary, 'isExperimentalSupported');
@@ -1093,7 +1134,7 @@ begin
     DarkLibrary := 0;
     Exit;
   end;
-  if Supported() then
+  if Supported() and not PrivatePluginRenderer then
   begin
     FollowsSharedState := True;
     LegacyBackend := ThemeName() = nil;
@@ -1101,7 +1142,7 @@ begin
     WasActive := Active;
     Exit;
   end;
-  Init;
+  if not Supported() then Init;
   if not Supported() then Exit;
   { Configuration returns false if the native facilities are unavailable.
     Fall back to the same GDI helper; do not load a second module. }

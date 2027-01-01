@@ -230,7 +230,8 @@ begin
 
   //FileVersionGet(ExtractFilePath(GetRealExeName) + 'opl3emu4v.dll', OPL3LibVersion);
 
-  InterlockedIncrement(UsedInstances);
+  if InterlockedIncrement(UsedInstances) = 1 then
+    SetPluginDarkModePreference(0);
   InitializeCriticalSection(RenderCritSect);
 
 end;
@@ -672,6 +673,7 @@ begin
   ChunkData.Write(PortC.CustomChanMask, SizeOf(Integer));
   ChunkData.Write(PortD.CustomChanMask, SizeOf(Integer));
 
+  WritePluginDarkModeChunk(ChunkData);
   data := ChunkData.Memory;
   result := ChunkData.Size;
 end;
@@ -772,6 +774,8 @@ begin
   finally
     LeaveCriticalSection(RenderCritSect);
   end;
+
+  ReadPluginDarkModeChunk(ChunkData);
 
   if Assigned(Editor) and (EditorHandle <> 0) then
     postMessage(EditorHandle, WM_UPDATECONTROLS, NativeUInt(Self), 0);
