@@ -127,9 +127,10 @@ end;
 
 procedure InstallPluginDarkModeMenu(Editor: TForm);
 begin
-  if not PluginDarkModeManualAvailable then Exit;
-  if (Editor <> nil) and (Editor.PopupMenu = nil) then
+  if Editor = nil then Exit;
+  if PluginDarkModeManualAvailable and (Editor.PopupMenu = nil) then
     Editor.PopupMenu := TPluginDarkModeMenu.Create(Editor);
+  InitializeDarkMenus;
 end;
 
 procedure UpdatePluginDarkModeMenus;
