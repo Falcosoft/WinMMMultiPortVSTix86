@@ -907,8 +907,9 @@ begin
       Exit;
     end;
   end;
-  { No system dark-mode preference exists on the legacy backend. }
-  if LegacyBackend then Exit;
+  { The actual OS, rather than the selected renderer, determines whether
+    its dark-mode preference is available. }
+  if NativeWindowsBuild < 10240 then Exit;
   if RegOpenKeyEx(HKEY_CURRENT_USER,
     'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize',
     0, KEY_QUERY_VALUE, Key) <> ERROR_SUCCESS then Exit;
